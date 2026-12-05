@@ -2,6 +2,7 @@ package backend
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -282,5 +283,48 @@ func TestRealBackendDiffUnableToObtainFallsBack(t *testing.T) {
 	_, err := rb.DiffSnapshots("zpool/app", "s1", "")
 	if !errors.Is(err, ErrDiffUnavailable) {
 		t.Fatalf("expected ErrDiffUnavailable, got %v", err)
+	}
+}
+
+
+func TestRealBackendAutoSudoFallback(t *testing.T) {
+	var calls []string
+	rb := &RealBackend{
+		ZFSSudo: "auto",
+		runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			if name == "zfs" && len(args) >= 2 && args[0] == "snapshot" {
+				return nil, []byte("cannot create snapshot: permission denied\n"), errors.New("exit status 1")
+			}
+			if name == "sudo" && len(args) >= 3 && args[0] == "-n" && args[1] == "zfs" && args[2] == "snapshot" {
+				return nil, nil, nil
+			}
+			return nil, nil, errors.New("unexpected call")
+		},
+	}
+
+	if err := rb.CreateSnapshot("zpool/app", "test_snap"); err != nil {
+		t.Fatalf("expected auto sudo -n fallback to succeed, got %v", err)
+	}
+	if len(calls) != 2 || calls[0] != "zfs snapshot zpool/app@test_snap" || calls[1] != "sudo -n zfs snapshot zpool/app@test_snap" {
+		t.Fatalf("unexpected command sequence: %v", calls)
+	}
+}
+
+func TestRealBackendAlwaysSudo(t *testing.T) {
+	var calls []string
+	rb := &RealBackend{
+		ZFSSudo: "always",
+		runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+			calls = append(calls, name+" "+strings.Join(args, " "))
+			return nil, nil, nil
+		},
+	}
+
+	if err := rb.DestroySnapshot("zpool/app", "old_snap"); err != nil {
+		t.Fatalf("expected always sudo to succeed, got %v", err)
+	}
+	if len(calls) != 1 || calls[0] != "sudo -n zfs destroy zpool/app@old_snap" {
+		t.Fatalf("expected direct sudo -n zfs destroy, got %v", calls)
 	}
 }

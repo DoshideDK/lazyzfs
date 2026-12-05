@@ -31,11 +31,19 @@ type UIConfig struct {
 	DateFormat  string `toml:"date_format"`
 }
 
+// PrivilegeConfig controls selective privilege escalation for zfs and rsync subcommands.
+// ztui itself and interactive tools (yazi, nvim, $SHELL) always remain under the current user.
+type PrivilegeConfig struct {
+	ZFSSudo     string `toml:"zfs_sudo"`     // auto | always | never
+	RestoreSudo bool   `toml:"restore_sudo"` // default UseSudo for restore modal & CLI zr
+}
+
 // Config is the root configuration structure loaded from config.toml.
 type Config struct {
 	Tools       ToolsConfig                    `toml:"tools"`
 	Restore     RestoreConfig                  `toml:"restore"`
 	UI          UIConfig                       `toml:"ui"`
+	Privilege   PrivilegeConfig                `toml:"privilege"`
 	Keybindings map[string]map[string][]string `toml:"keybindings"`
 
 	// Keymap is compiled after loading and validating Keybindings.
@@ -59,6 +67,10 @@ func DefaultConfig() *Config {
 			ShowHelpBar: true,
 			Mouse:       true,
 			DateFormat:  "2006-01-02 15:04",
+		},
+		Privilege: PrivilegeConfig{
+			ZFSSudo:     "auto",
+			RestoreSudo: false,
 		},
 		Keybindings: make(map[string]map[string][]string),
 	}
@@ -127,6 +139,11 @@ func ParseInto(data []byte, cfg *Config) error {
 	default:
 		return fmt.Errorf("tools.diff_renderer must be one of auto|builtin|delta|difft, got %q", cfg.Tools.DiffRenderer)
 	}
+	switch cfg.Privilege.ZFSSudo {
+	case "auto", "always", "never":
+	default:
+		return fmt.Errorf("privilege.zfs_sudo must be one of auto|always|never, got %q", cfg.Privilege.ZFSSudo)
+	}
 
 	km, err := BuildKeymap(cfg.Keybindings)
 	if err != nil {
@@ -160,6 +177,13 @@ func DefaultConfigTOML() string {
 	buf.WriteString("show_help_bar = true\n")
 	buf.WriteString("mouse = true\n")
 	buf.WriteString("date_format = \"2006-01-02 15:04\"\n\n")
+
+	buf.WriteString("[privilege]\n")
+	buf.WriteString("# Selective privilege escalation (keeps ztui/yazi/nvim in your normal user env):\n")
+	buf.WriteString("# zfs_sudo: \"auto\" (try non-interactive sudo -n on permission denied) | \"always\" | \"never\"\n")
+	buf.WriteString("zfs_sudo = \"auto\"\n")
+	buf.WriteString("# restore_sudo: default to sudo rsync for restore modal & CLI zr\n")
+	buf.WriteString("restore_sudo = false\n\n")
 
 	buf.WriteString("# Keybindings (override only what you want; set [] to disable)\n")
 	scopes := []Scope{ScopeGlobal, ScopeNav, ScopeSnapshots, ScopeFiles, ScopePreview}

@@ -286,7 +286,7 @@ func runRestore(svc core.Engine, cfg *config.Config, args []string, defaultTarge
 	dryRun := false
 	printOnly := false
 	noSnap := false
-	useSudo := false
+	useSudo := cfg.Privilege.RestoreSudo
 
 	var beforeSep []string
 	var afterSep []string
@@ -323,6 +323,8 @@ func runRestore(svc core.Engine, cfg *config.Config, args []string, defaultTarge
 			noSnap = true
 		case a == "--sudo":
 			useSudo = true
+		case a == "--no-sudo":
+			useSudo = false
 		case a == "--":
 			afterSep = append(afterSep, args[i+1:]...)
 			i = len(args)

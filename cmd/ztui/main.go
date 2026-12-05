@@ -104,7 +104,7 @@ func main() {
 		b = mb
 		defaultTarget = mb.RootDir
 	default:
-		b = backend.NewRealBackend()
+		b = backend.NewRealBackendWithPrivilege(cfg.Privilege.ZFSSudo)
 	}
 
 	svc := core.NewService(b)

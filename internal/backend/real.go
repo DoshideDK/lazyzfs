@@ -20,13 +20,54 @@ type RealBackend struct {
 	// runCmd executes an external command and returns combined stdout/stderr on error,
 	// or stdout on success. Defaults to execCommand.
 	runCmd func(name string, args ...string) (stdout []byte, stderr []byte, err error)
+	// ZFSSudo controls non-interactive sudo escalation for zfs diff/snapshot/destroy:
+	// "auto" (default), "always", or "never".
+	ZFSSudo string
 }
 
 // NewRealBackend returns a new RealBackend using the system's zfs/findmnt/df binaries.
 func NewRealBackend() *RealBackend {
-	return &RealBackend{
-		runCmd: execCommand,
+	return NewRealBackendWithPrivilege("auto")
+}
+
+// NewRealBackendWithPrivilege returns a RealBackend configured with the given zfs_sudo policy.
+func NewRealBackendWithPrivilege(zfsSudo string) *RealBackend {
+	if zfsSudo == "" {
+		zfsSudo = "auto"
 	}
+	return &RealBackend{
+		runCmd:  execCommand,
+		ZFSSudo: zfsSudo,
+	}
+}
+
+func (r *RealBackend) runZfsPrivileged(args ...string) (string, string, error) {
+	policy := r.ZFSSudo
+	if policy == "" {
+		policy = "never"
+	}
+
+	sudoArgs := append([]string{"-n", "zfs"}, args...)
+	if policy == "always" {
+		return r.exec("sudo", sudoArgs...)
+	}
+
+	stdout, stderr, err := r.exec("zfs", args...)
+	if err == nil || policy != "auto" {
+		return stdout, stderr, err
+	}
+
+	lower := strings.ToLower(stderr)
+	if strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "operation not permitted") ||
+		strings.Contains(lower, "not permitted") ||
+		strings.Contains(lower, "unable to determine") ||
+		strings.Contains(lower, "unable to obtain") {
+		if sOut, sErr, sErrCode := r.exec("sudo", sudoArgs...); sErrCode == nil {
+			return sOut, sErr, nil
+		}
+	}
+	return stdout, stderr, err
 }
 
 func execCommand(name string, args ...string) ([]byte, []byte, error) {
@@ -120,7 +161,7 @@ func (r *RealBackend) ListSnapshots(dataset string) ([]Snapshot, error) {
 // CreateSnapshot creates a new snapshot on dataset.
 func (r *RealBackend) CreateSnapshot(dataset, snapName string) error {
 	target := dataset + "@" + snapName
-	_, stderr, err := r.exec("zfs", "snapshot", target)
+	_, stderr, err := r.runZfsPrivileged("snapshot", target)
 	if err != nil {
 		msg := strings.TrimSpace(stderr)
 		if strings.Contains(strings.ToLower(msg), "already exists") {
@@ -134,7 +175,7 @@ func (r *RealBackend) CreateSnapshot(dataset, snapName string) error {
 // DestroySnapshot removes an existing snapshot from dataset.
 func (r *RealBackend) DestroySnapshot(dataset, snapName string) error {
 	target := dataset + "@" + snapName
-	_, stderr, err := r.exec("zfs", "destroy", target)
+	_, stderr, err := r.runZfsPrivileged("destroy", target)
 	if err != nil {
 		msg := strings.TrimSpace(stderr)
 		lower := strings.ToLower(msg)
@@ -181,7 +222,7 @@ func (r *RealBackend) runZfsDiff(dataset, mp, fromSnap, toSnap string) ([]DiffEn
 		args = append(args, dataset+"@"+toSnap)
 	}
 
-	stdout, stderr, err := r.exec("zfs", args...)
+	stdout, stderr, err := r.runZfsPrivileged(args...)
 	if err != nil {
 		msg := strings.TrimSpace(stderr)
 		lower := strings.ToLower(msg)
