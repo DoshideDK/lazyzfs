@@ -163,7 +163,7 @@ func runLogCmd(svc *core.Service, cfg *config.Config, target string) {
 	}
 	fmt.Printf("=== Snapshot Log: %s (path: %s) ===\n", tc.Dataset, displayRel(tc.RelPath))
 	for _, s := range snaps {
-		fmt.Printf("  %-8s  %-28s  [%s]\n", s.Label, s.Snapshot.Name, s.Snapshot.CreatedAt.Format(cfg.UI.DateFormat))
+		fmt.Printf("  %-8s  %-28s  [%s]\n", s.Label, s.Snapshot.Name, s.Snapshot.CreatedAt.Local().Format(cfg.UI.DateFormat))
 	}
 }
 
@@ -190,7 +190,7 @@ func runHistoryCmd(svc *core.Service, cfg *config.Config, target string) {
 			v.SnapRef.Label,
 			v.Status,
 			v.SnapRef.Snapshot.Name,
-			v.SnapRef.Snapshot.CreatedAt.Format(cfg.UI.DateFormat),
+			v.SnapRef.Snapshot.CreatedAt.Local().Format(cfg.UI.DateFormat),
 			v.Size,
 			v.SizeDelta,
 			folded,
@@ -275,7 +275,7 @@ func printDemoSummary(mb *backend.MockBackend, cfg *config.Config) {
 		if i > 0 {
 			ref = fmt.Sprintf("HEAD~%d", i)
 		}
-		fmt.Printf("  %-7s  %-24s  [%s]\n", ref, s.Name, s.CreatedAt.Format(cfg.UI.DateFormat))
+		fmt.Printf("  %-7s  %-24s  [%s]\n", ref, s.Name, s.CreatedAt.Local().Format(cfg.UI.DateFormat))
 	}
 	if len(snaps) > 0 {
 		diffs, err := mb.DiffSnapshots(mb.Dataset, snaps[0].Name, "")

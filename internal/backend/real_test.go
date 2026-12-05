@@ -207,3 +207,80 @@ func TestRealBackendErrorMappings(t *testing.T) {
 		}
 	})
 }
+
+
+func TestRealBackendDiffSameSnapshotShortCircuits(t *testing.T) {
+	called := false
+	rb := &RealBackend{
+		runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+			called = true
+			return nil, nil, errors.New("should not be called")
+		},
+	}
+
+	entries, err := rb.DiffSnapshots("zpool/app", "20261206_033417", "20261206_033417")
+	if err != nil {
+		t.Fatalf("expected nil error for same-snapshot diff, got %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected empty diff entries, got %+v", entries)
+	}
+	if called {
+		t.Fatalf("expected runCmd not to be called when fromSnap == toSnap")
+	}
+}
+
+func TestRealBackendDiffReversesOrderOnNotEarlier(t *testing.T) {
+	rb := &RealBackend{
+		runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+			if name == "zfs" && len(args) >= 2 && args[0] == "get" {
+				return []byte("/mnt/app\n"), nil, nil
+			}
+			if name == "zfs" && len(args) == 4 && args[0] == "diff" {
+				if args[2] == "zpool/app@newer" && args[3] == "zpool/app@older" {
+					return nil, []byte("Unable to obtain diffs: not an earlier snapshot from the same fs\n"), errors.New("exit status 1")
+				}
+				if args[2] == "zpool/app@older" && args[3] == "zpool/app@newer" {
+					return []byte("+\t/mnt/app/added.txt\n-\t/mnt/app/removed.txt\nM\t/mnt/app/mod.txt\nR\t/mnt/app/old.txt\t/mnt/app/new.txt\n"), nil, nil
+				}
+			}
+			return nil, nil, errors.New("unexpected command")
+		},
+	}
+
+	entries, err := rb.DiffSnapshots("zpool/app", "newer", "older")
+	if err != nil {
+		t.Fatalf("expected reversed diff to succeed, got %v", err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 entries, got %d", len(entries))
+	}
+	if entries[0].Kind != DiffRemoved || entries[0].RelPath != "/added.txt" {
+		t.Fatalf("expected added->removed inversion, got %+v", entries[0])
+	}
+	if entries[1].Kind != DiffAdded || entries[1].RelPath != "/removed.txt" {
+		t.Fatalf("expected removed->added inversion, got %+v", entries[1])
+	}
+	if entries[2].Kind != DiffModified || entries[2].RelPath != "/mod.txt" {
+		t.Fatalf("expected modified preserved, got %+v", entries[2])
+	}
+	if entries[3].Kind != DiffRenamed || entries[3].OldPath != "/new.txt" || entries[3].RelPath != "/old.txt" {
+		t.Fatalf("expected rename inverted, got %+v", entries[3])
+	}
+}
+
+func TestRealBackendDiffUnableToObtainFallsBack(t *testing.T) {
+	rb := &RealBackend{
+		runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+			if name == "zfs" && len(args) >= 2 && args[0] == "get" {
+				return []byte("/mnt/app\n"), nil, nil
+			}
+			return nil, []byte("Unable to obtain diffs: permission denied\n"), errors.New("exit status 1")
+		},
+	}
+
+	_, err := rb.DiffSnapshots("zpool/app", "s1", "")
+	if !errors.Is(err, ErrDiffUnavailable) {
+		t.Fatalf("expected ErrDiffUnavailable, got %v", err)
+	}
+}

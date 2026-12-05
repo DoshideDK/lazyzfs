@@ -38,6 +38,9 @@ func DiffDirectory(ctx context.Context, b backend.Backend, tc TargetContext, fro
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	if fromSnap != "" && fromSnap == toSnap {
+		return []backend.DiffEntry{}, false, nil
+	}
 
 	normRel := normalizeRelPath(tc.RelPath)
 

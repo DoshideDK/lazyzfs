@@ -148,11 +148,34 @@ func (r *RealBackend) DestroySnapshot(dataset, snapName string) error {
 
 // DiffSnapshots returns changed paths between fromSnap and toSnap (or live if toSnap == "").
 func (r *RealBackend) DiffSnapshots(dataset, fromSnap, toSnap string) ([]DiffEntry, error) {
+	if toSnap != "" && fromSnap == toSnap {
+		return []DiffEntry{}, nil
+	}
+
 	mp, err := r.datasetMountpoint(dataset)
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolve mountpoint for %s: %v", ErrDiffUnavailable, dataset, err)
 	}
 
+	entries, err := r.runZfsDiff(dataset, mp, fromSnap, toSnap)
+	if err == nil {
+		return entries, nil
+	}
+
+	// OpenZFS requires the first snapshot to be earlier than the second.
+	// If the user pinned a newer snapshot as base and selected an older snapshot,
+	// flip the order and invert Added <-> Removed semantics.
+	if toSnap != "" && strings.Contains(strings.ToLower(err.Error()), "earlier snapshot") {
+		revEntries, revErr := r.runZfsDiff(dataset, mp, toSnap, fromSnap)
+		if revErr == nil {
+			return invertDiffEntries(revEntries), nil
+		}
+	}
+
+	return nil, err
+}
+
+func (r *RealBackend) runZfsDiff(dataset, mp, fromSnap, toSnap string) ([]DiffEntry, error) {
 	args := []string{"diff", "-H", dataset + "@" + fromSnap}
 	if toSnap != "" {
 		args = append(args, dataset+"@"+toSnap)
@@ -162,15 +185,36 @@ func (r *RealBackend) DiffSnapshots(dataset, fromSnap, toSnap string) ([]DiffEnt
 	if err != nil {
 		msg := strings.TrimSpace(stderr)
 		lower := strings.ToLower(msg)
+		// Preserve "earlier snapshot" errors so the caller can retry in reverse order.
+		if strings.Contains(lower, "earlier snapshot") {
+			return nil, fmt.Errorf("zfs diff %s: %w (%s)", strings.Join(args[2:], " "), err, msg)
+		}
 		if strings.Contains(lower, "permission denied") ||
 			strings.Contains(lower, "operation not permitted") ||
 			strings.Contains(lower, "not permitted") ||
-			strings.Contains(lower, "unable to determine") {
+			strings.Contains(lower, "unable to determine") ||
+			strings.Contains(lower, "unable to obtain") {
 			return nil, fmt.Errorf("%w: %v (%s)", ErrDiffUnavailable, err, msg)
 		}
 		return nil, fmt.Errorf("zfs diff %s: %w (%s)", strings.Join(args[2:], " "), err, msg)
 	}
 	return parseZfsDiffOutput(stdout, mp)
+}
+
+func invertDiffEntries(entries []DiffEntry) []DiffEntry {
+	out := make([]DiffEntry, len(entries))
+	for i, e := range entries {
+		switch e.Kind {
+		case DiffAdded:
+			e.Kind = DiffRemoved
+		case DiffRemoved:
+			e.Kind = DiffAdded
+		case DiffRenamed:
+			e.RelPath, e.OldPath = e.OldPath, e.RelPath
+		}
+		out[i] = e
+	}
+	return out
 }
 
 func stripZfsControlPath(p string) string {

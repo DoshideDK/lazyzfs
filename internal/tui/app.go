@@ -1378,7 +1378,7 @@ func (a *App) renderSnapshotsPane(width, height int) string {
 			}
 			ts := ""
 			if !s.Snapshot.CreatedAt.IsZero() {
-				ts = s.Snapshot.CreatedAt.Format(dateFmt)
+				ts = s.Snapshot.CreatedAt.Local().Format(dateFmt)
 			}
 			raw := fmt.Sprintf("%s %-7s %s", pin, s.Label, ts)
 			if ts == "" {
@@ -1481,7 +1481,7 @@ func (a *App) renderHistoryPane(width, height int) string {
 			badge := changeStatusBadge(v.Status)
 			ts := ""
 			if !v.SnapRef.Snapshot.CreatedAt.IsZero() {
-				ts = v.SnapRef.Snapshot.CreatedAt.Format(dateFmt)
+				ts = v.SnapRef.Snapshot.CreatedAt.Local().Format(dateFmt)
 			}
 			delta := formatSizeDelta(v.SizeDelta)
 			folded := ""
