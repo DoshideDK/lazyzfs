@@ -249,3 +249,29 @@ func TestRenderFileDiff(t *testing.T) {
 		}
 	})
 }
+
+
+func TestFilterDiffEntriesExcludesModifiedCWDNoise(t *testing.T) {
+	raw := []backend.DiffEntry{
+		{Kind: backend.DiffModified, RelPath: "/"},
+		{Kind: backend.DiffModified, RelPath: "/test"},
+		{Kind: backend.DiffAdded, RelPath: "/test/new.txt"},
+		{Kind: backend.DiffModified, RelPath: "/test/sub/a.go"},
+		{Kind: backend.DiffModified, RelPath: "/other/b.go"},
+	}
+
+	gotSub := filterDiffEntries(raw, "/test", true)
+	if len(gotSub) != 2 {
+		t.Fatalf("expected 2 entries under /test (excluding M /test), got %+v", gotSub)
+	}
+	if gotSub[0].RelPath != "/test/new.txt" || gotSub[1].RelPath != "/test/sub/a.go" {
+		t.Fatalf("unexpected entries: %+v", gotSub)
+	}
+
+	gotRoot := filterDiffEntries(raw, "", true)
+	for _, e := range gotRoot {
+		if e.RelPath == "/" && e.Kind == backend.DiffModified {
+			t.Fatalf("expected M / root noise to be excluded, got %+v", gotRoot)
+		}
+	}
+}

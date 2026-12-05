@@ -48,7 +48,7 @@ func DiffDirectory(ctx context.Context, b backend.Backend, tc TargetContext, fro
 	if b != nil {
 		rawEntries, err := b.DiffSnapshots(tc.Dataset, fromSnap, toSnap)
 		if err == nil {
-			filtered := filterDiffEntries(rawEntries, normRel)
+			filtered := filterDiffEntries(rawEntries, normRel, tc.IsDir)
 			return filtered, false, nil
 		}
 		if !errors.Is(err, backend.ErrDiffUnavailable) {
@@ -281,18 +281,28 @@ func normalizeRelPath(rel string) string {
 	return strings.TrimRight(cleaned, "/")
 }
 
-func filterDiffEntries(entries []backend.DiffEntry, normRel string) []backend.DiffEntry {
+func filterDiffEntries(entries []backend.DiffEntry, normRel string, isDir bool) []backend.DiffEntry {
+	var out []backend.DiffEntry
 	if normRel == "" {
-		out := make([]backend.DiffEntry, len(entries))
-		copy(out, entries)
+		out = make([]backend.DiffEntry, 0, len(entries))
+		for _, e := range entries {
+			// Skip noise entry for the dataset root directory itself (mtime bump from child edits).
+			if isDir && e.Kind == backend.DiffModified && (e.RelPath == "" || e.RelPath == "/") {
+				continue
+			}
+			out = append(out, e)
+		}
 		sort.Slice(out, func(i, j int) bool {
 			return out[i].RelPath < out[j].RelPath
 		})
 		return out
 	}
 	prefix := normRel + "/"
-	var out []backend.DiffEntry
 	for _, e := range entries {
+		// Skip noise entry for the target cwd directory itself (mtime bump from child edits).
+		if isDir && e.Kind == backend.DiffModified && e.RelPath == normRel {
+			continue
+		}
 		if e.RelPath == normRel || strings.HasPrefix(e.RelPath, prefix) ||
 			(e.OldPath != "" && (e.OldPath == normRel || strings.HasPrefix(e.OldPath, prefix))) {
 			out = append(out, e)
