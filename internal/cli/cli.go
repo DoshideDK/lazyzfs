@@ -881,25 +881,37 @@ func dateFormat(cfg *config.Config) string {
 }
 
 
-// runStep implements `ztui step <older|newer|live> [path]` for native Yazi Time Machine navigation.
+// runStep implements `ztui step [--all] <older|newer|live> [path]` for native Yazi Time Machine navigation.
+// By default it deduplicates snapshots recursively for the target cwd (skipping unchanged snapshots);
+// pass --all to step through every snapshot without deduplication.
 // Output format (tab-separated): <target_dir>\t<label>\t<snap_name>\t<dataset>
 // Exit code 3 indicates a timeline boundary (already at LIVE or oldest snapshot).
 func runStep(svc core.Engine, args []string, defaultTarget string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(stdout, "Usage: ztui step <older|newer|live> [path]")
-		if len(args) == 0 {
-			return 2
+	includeAll := false
+	var pos []string
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			fmt.Fprintln(stdout, "Usage: ztui step [--all] <older|newer|live> [path]")
+			return 0
+		case "--all":
+			includeAll = true
+		default:
+			pos = append(pos, a)
 		}
-		return 0
 	}
-
-	dir := strings.ToLower(args[0])
-	if dir != "older" && dir != "newer" && dir != "live" {
-		fmt.Fprintf(stderr, "Error: step direction must be older, newer, or live (got %q)\n", args[0])
+	if len(pos) == 0 {
+		fmt.Fprintln(stdout, "Usage: ztui step [--all] <older|newer|live> [path]")
 		return 2
 	}
 
-	target := resolveTargetPath(firstOrEmpty(args[1:]), defaultTarget)
+	dir := strings.ToLower(pos[0])
+	if dir != "older" && dir != "newer" && dir != "live" {
+		fmt.Fprintf(stderr, "Error: step direction must be older, newer, or live (got %q)\n", pos[0])
+		return 2
+	}
+
+	target := resolveTargetPath(firstOrEmpty(pos[1:]), defaultTarget)
 	tc, err := svc.ResolveContext(target)
 	if err != nil {
 		fmt.Fprintf(stderr, "Not on a ZFS dataset: %v\n", err)
@@ -916,49 +928,82 @@ func runStep(svc core.Engine, args []string, defaultTarget string, stdout, stder
 		return 0
 	}
 
-	snaps, err := svc.ListFilteredSnapshots(context.Background(), tc)
+	ctx := context.Background()
+	allSnaps, err := svc.ListFilteredSnapshots(ctx, tc)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
-	if len(snaps) == 0 {
+	if len(allSnaps) == 0 {
 		fmt.Fprintf(stderr, "No snapshots found for %s\n", tc.Dataset)
 		return 3
 	}
 
-	// Current position: -1 = LIVE, 0 = HEAD, 1 = HEAD~1, ...
-	curIdx := -1
-	if tc.InitialSnap != "" {
-		for i, s := range snaps {
-			if s.Snapshot.Name == tc.InitialSnap {
-				curIdx = i
-				break
+	// Build full index map (0 = newest .. N-1 = oldest) so we can step cleanly even if
+	// the user is currently inside a folded/deduplicated snapshot.
+	snapRank := make(map[string]int, len(allSnaps))
+	for i, s := range allSnaps {
+		snapRank[s.Snapshot.Name] = i
+	}
+
+	snaps := allSnaps
+	if !includeAll {
+		versions, histErr := svc.FileHistory(ctx, tc, tc.RelPath, false)
+		if histErr == nil && len(versions) > 0 {
+			dedup := make([]core.SnapRef, 0, len(versions))
+			for _, v := range versions {
+				if v.Exists {
+					dedup = append(dedup, v.SnapRef)
+				}
+			}
+			if len(dedup) > 0 {
+				snaps = dedup
 			}
 		}
 	}
 
-	var nextIdx int
+	// Current rank in full timeline: -1 = LIVE, 0..N-1 = snapshot index (larger = older).
+	curRank := -1
+	if tc.InitialSnap != "" {
+		if r, ok := snapRank[tc.InitialSnap]; ok {
+			curRank = r
+		}
+	}
+
+	var chosen *core.SnapRef
 	if dir == "older" {
-		nextIdx = curIdx + 1
-		if nextIdx >= len(snaps) {
+		// Pick the first deduplicated snapshot strictly older than curRank.
+		for i := range snaps {
+			r := snapRank[snaps[i].Snapshot.Name]
+			if r > curRank {
+				chosen = &snaps[i]
+				break
+			}
+		}
+		if chosen == nil {
 			fmt.Fprintln(stderr, "Already at oldest snapshot")
 			return 3
 		}
 	} else { // newer
-		if curIdx <= -1 {
+		if curRank <= -1 {
 			fmt.Fprintln(stderr, "Already at LIVE")
 			return 3
 		}
-		nextIdx = curIdx - 1
+		// Pick the oldest-among-newer deduplicated snapshot (closest strictly newer than curRank).
+		for i := len(snaps) - 1; i >= 0; i-- {
+			r := snapRank[snaps[i].Snapshot.Name]
+			if r < curRank {
+				chosen = &snaps[i]
+				break
+			}
+		}
+		if chosen == nil {
+			liveDir := nearestExistingDir(tc.LivePath, tc.Mountpoint)
+			fmt.Fprintf(stdout, "%s\tLIVE\t\t%s\n", liveDir, tc.Dataset)
+			return 0
+		}
 	}
 
-	if nextIdx == -1 {
-		liveDir := nearestExistingDir(tc.LivePath, tc.Mountpoint)
-		fmt.Fprintf(stdout, "%s\tLIVE\t\t%s\n", liveDir, tc.Dataset)
-		return 0
-	}
-
-	chosen := snaps[nextIdx]
 	snapRoot := filepath.Join(tc.Mountpoint, ".zfs", "snapshot", chosen.Snapshot.Name)
 	snapDir := nearestExistingDir(chosen.SnapPath, snapRoot)
 	fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", snapDir, chosen.Label, chosen.Snapshot.Name, tc.Dataset)

@@ -440,34 +440,35 @@ func TestCLIStepNavigation(t *testing.T) {
 		t.Fatalf("expected exit 3 at LIVE newer, got %d (out=%q err=%q)", code, out.String(), errBuf.String())
 	}
 
-	// LIVE -> older goes to HEAD
+	// LIVE -> older on /src deduplicates away 20261205_180000_cleanup (no changes under /src)
+	// and lands directly on 20261205_140000_feat_a (HEAD~1).
 	out.Reset()
 	errBuf.Reset()
 	if code := Run(svc, cfg, []string{"step", "older", srcLive}, "", &out, &errBuf); code != 0 {
 		t.Fatalf("step older from LIVE failed: %d (%s)", code, errBuf.String())
 	}
 	parts := strings.Split(strings.TrimSpace(out.String()), "\t")
-	if len(parts) != 4 || parts[1] != "HEAD" || parts[2] != "20261205_180000_cleanup" {
-		t.Fatalf("unexpected HEAD step output: %q", out.String())
+	if len(parts) != 4 || parts[1] != "HEAD~1" || parts[2] != "20261205_140000_feat_a" {
+		t.Fatalf("expected deduplicated step to skip cleanup and land on feat_a, got: %q", out.String())
 	}
-	headDir := parts[0]
+	featADir := parts[0]
 
-	// HEAD -> older goes to HEAD~1
+	// feat_a -> older goes to init (HEAD~2)
 	out.Reset()
 	errBuf.Reset()
-	if code := Run(svc, cfg, []string{"step", "older", headDir}, "", &out, &errBuf); code != 0 {
-		t.Fatalf("step older from HEAD failed: %d (%s)", code, errBuf.String())
+	if code := Run(svc, cfg, []string{"step", "older", featADir}, "", &out, &errBuf); code != 0 {
+		t.Fatalf("step older from feat_a failed: %d (%s)", code, errBuf.String())
 	}
 	parts = strings.Split(strings.TrimSpace(out.String()), "\t")
-	if len(parts) != 4 || parts[1] != "HEAD~1" || parts[2] != "20261205_140000_feat_a" {
-		t.Fatalf("unexpected HEAD~1 step output: %q", out.String())
+	if len(parts) != 4 || parts[1] != "HEAD~2" || parts[2] != "20261205_100000_init" {
+		t.Fatalf("unexpected HEAD~2 step output: %q", out.String())
 	}
-	head1Dir := parts[0]
+	initDir := parts[0]
 
-	// HEAD~1 -> live jumps straight back to live
+	// init -> live jumps straight back to live
 	out.Reset()
 	errBuf.Reset()
-	if code := Run(svc, cfg, []string{"step", "live", head1Dir}, "", &out, &errBuf); code != 0 {
+	if code := Run(svc, cfg, []string{"step", "live", initDir}, "", &out, &errBuf); code != 0 {
 		t.Fatalf("step live failed: %d (%s)", code, errBuf.String())
 	}
 	parts = strings.Split(strings.TrimSpace(out.String()), "\t")
@@ -475,14 +476,25 @@ func TestCLIStepNavigation(t *testing.T) {
 		t.Fatalf("unexpected live step output: %q", out.String())
 	}
 
-	// HEAD -> newer returns to LIVE
+	// feat_a -> newer returns to LIVE (since cleanup was deduplicated)
 	out.Reset()
 	errBuf.Reset()
-	if code := Run(svc, cfg, []string{"step", "newer", headDir}, "", &out, &errBuf); code != 0 {
-		t.Fatalf("step newer from HEAD failed: %d (%s)", code, errBuf.String())
+	if code := Run(svc, cfg, []string{"step", "newer", featADir}, "", &out, &errBuf); code != 0 {
+		t.Fatalf("step newer from feat_a failed: %d (%s)", code, errBuf.String())
 	}
 	parts = strings.Split(strings.TrimSpace(out.String()), "\t")
 	if len(parts) != 4 || parts[0] != srcLive || parts[1] != "LIVE" {
 		t.Fatalf("unexpected newer->LIVE output: %q", out.String())
+	}
+
+	// --all disables deduplication and lands on HEAD (cleanup)
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(svc, cfg, []string{"step", "--all", "older", srcLive}, "", &out, &errBuf); code != 0 {
+		t.Fatalf("step --all older failed: %d (%s)", code, errBuf.String())
+	}
+	parts = strings.Split(strings.TrimSpace(out.String()), "\t")
+	if len(parts) != 4 || parts[1] != "HEAD" || parts[2] != "20261205_180000_cleanup" {
+		t.Fatalf("expected --all to land on HEAD (cleanup), got: %q", out.String())
 	}
 }

@@ -138,3 +138,53 @@ func TestFileHistoryDeduplication(t *testing.T) {
 		}
 	})
 }
+
+
+func TestFileHistoryRecursiveDirectoryDedup(t *testing.T) {
+	dir := t.TempDir()
+	mb, err := backend.SeedDemo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// In SeedDemo:
+	// snap1 (init):    README.md, src/main.go (v1), config/legacy.conf
+	// snap2 (feat_a):  src/main.go modified (v2); README.md & config/ untouched
+	// snap3 (cleanup): README.md modified, config/legacy.conf deleted; src/ untouched
+	//
+	// Therefore:
+	// - For /src:     only snap2 (modified) and snap1 (created) have changes; snap3 is folded!
+	// - For /config:  only snap3 (legacy.conf removed) and snap1 (created) have changes; snap2 is folded!
+	tc, err := ResolveContext(mb, filepath.Join(dir, "src"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcVers, err := FileHistory(context.Background(), mb, tc, "/src", false)
+	if err != nil {
+		t.Fatalf("FileHistory(/src) failed: %v", err)
+	}
+	if len(srcVers) != 2 {
+		t.Fatalf("expected 2 deduplicated snapshots for /src (feat_a + init), got %d: %+v", len(srcVers), srcVers)
+	}
+	if srcVers[0].SnapRef.Snapshot.Name != "20261205_140000_feat_a" || srcVers[0].Collapsed != 1 {
+		t.Fatalf("expected feat_a with 1 collapsed (cleanup), got %+v", srcVers[0])
+	}
+	if srcVers[1].SnapRef.Snapshot.Name != "20261205_100000_init" {
+		t.Fatalf("expected init as oldest for /src, got %+v", srcVers[1])
+	}
+
+	// Switching directory to /config must yield a different deduplicated snapshot set!
+	cfgVers, err := FileHistory(context.Background(), mb, tc, "/config", false)
+	if err != nil {
+		t.Fatalf("FileHistory(/config) failed: %v", err)
+	}
+	if len(cfgVers) != 2 {
+		t.Fatalf("expected 2 deduplicated snapshots for /config (cleanup + init), got %d: %+v", len(cfgVers), cfgVers)
+	}
+	if cfgVers[0].SnapRef.Snapshot.Name != "20261205_180000_cleanup" {
+		t.Fatalf("expected cleanup as newest change for /config, got %+v", cfgVers[0])
+	}
+	if cfgVers[1].SnapRef.Snapshot.Name != "20261205_100000_init" || cfgVers[1].Collapsed != 1 {
+		t.Fatalf("expected init with 1 collapsed (feat_a) for /config, got %+v", cfgVers[1])
+	}
+}

@@ -327,6 +327,9 @@ func TestChordJumpToTop(t *testing.T) {
 	app := NewApp(eng, config.DefaultConfig(), testTargetDir())
 	runCmd(app, app.Init())
 
+	// Toggle off default changed-only dedup so all 3 stub snapshots are visible.
+	runCmd(app, sendKey(app, "f"))
+
 	// Move cursor down twice to index 2.
 	runCmd(app, sendKey(app, "j"))
 	runCmd(app, sendKey(app, "j"))

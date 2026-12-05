@@ -72,6 +72,24 @@ func FileHistory(ctx context.Context, b backend.Backend, tc TargetContext, relPa
 		return nil, err
 	}
 
+	// For directories, lstat mtime alone misses recursive edits in nested subdirectories.
+	// Use concurrent DiffDirectory (native zfs diff fast-path + walk fallback) on adjacent
+	// existing snapshot pairs so unchanged snapshots for this recursive cwd are folded accurately.
+	var pairChanged []bool
+	isTargetDir := false
+	for _, s := range samples {
+		if s.exists && s.info.IsDir() {
+			isTargetDir = true
+			break
+		}
+	}
+	if isTargetDir && len(snaps) > 1 {
+		pairChanged = computeAdjacentDirChanges(ctx, b, tc, targetRel, snaps, samples)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
 	// Walk oldest -> newest (len(snaps)-1 down to 0) to classify each snapshot.
 	chronological := make([]FileVersion, 0, len(snaps))
 	var prevInfo os.FileInfo
@@ -115,14 +133,22 @@ func FileHistory(ctx context.Context, b backend.Backend, tc TargetContext, relPa
 			prevExists = true
 			prevInfo = sample.info
 			lastExistingSize = ver.Size
-		} else if isFileUnchanged(prevInfo, sample.info) {
-			ver.Status = StatusUnchanged
-			ver.SizeDelta = 0
 		} else {
-			ver.Status = StatusModified
-			ver.SizeDelta = ver.Size - lastExistingSize
-			prevInfo = sample.info
-			lastExistingSize = ver.Size
+			unchanged := false
+			if prevInfo.IsDir() && sample.info.IsDir() && len(pairChanged) == len(snaps) {
+				unchanged = !pairChanged[i]
+			} else {
+				unchanged = isFileUnchanged(prevInfo, sample.info)
+			}
+			if unchanged {
+				ver.Status = StatusUnchanged
+				ver.SizeDelta = 0
+			} else {
+				ver.Status = StatusModified
+				ver.SizeDelta = ver.Size - lastExistingSize
+				prevInfo = sample.info
+				lastExistingSize = ver.Size
+			}
 		}
 
 		chronological = append(chronological, ver)
@@ -166,4 +192,71 @@ func isFileUnchanged(prev, curr os.FileInfo) bool {
 		return prev.ModTime().Equal(curr.ModTime())
 	}
 	return prev.Size() == curr.Size() && prev.ModTime().Equal(curr.ModTime())
+}
+
+
+// computeAdjacentDirChanges concurrently diffs each adjacent pair of existing directory snapshots
+// scoped recursively to targetRel. result[i] is true if snaps[i] differs from the immediately
+// older snapshot snaps[i+1] anywhere under targetRel.
+func computeAdjacentDirChanges(
+	ctx context.Context,
+	b backend.Backend,
+	tc TargetContext,
+	targetRel string,
+	snaps []backend.Snapshot,
+	samples []statSample,
+) []bool {
+	changed := make([]bool, len(snaps))
+	dirTC := TargetContext{
+		Dataset:    tc.Dataset,
+		Mountpoint: tc.Mountpoint,
+		RelPath:    targetRel,
+		IsDir:      true,
+	}
+
+	type diffJob struct {
+		newerIdx int
+		olderIdx int
+	}
+	var pending []diffJob
+	for i := len(snaps) - 2; i >= 0; i-- {
+		if samples[i].exists && samples[i+1].exists && samples[i].info.IsDir() && samples[i+1].info.IsDir() {
+			pending = append(pending, diffJob{newerIdx: i, olderIdx: i + 1})
+		}
+	}
+	if len(pending) == 0 {
+		return changed
+	}
+
+	workers := boundedWorkerCount(len(pending))
+	if workers > 8 {
+		workers = 8
+	}
+	jobs := make(chan diffJob, len(pending))
+	for _, j := range pending {
+		jobs <- j
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				entries, _, err := DiffDirectory(ctx, b, dirTC, snaps[j.olderIdx].Name, snaps[j.newerIdx].Name)
+				if err != nil {
+					// On unexpected error, keep the snapshot visible rather than silently hiding it.
+					changed[j.newerIdx] = true
+					continue
+				}
+				changed[j.newerIdx] = len(entries) > 0
+			}
+		}()
+	}
+	wg.Wait()
+	return changed
 }

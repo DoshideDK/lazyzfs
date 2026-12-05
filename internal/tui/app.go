@@ -194,6 +194,7 @@ func NewApp(engine core.Engine, cfg *config.Config, tc core.TargetContext) *App 
 		height:            30,
 		view:              initialView,
 		focus:             paneSnapshots,
+		changedOnly:       true,
 		searchInput:       si,
 		treeRelPath:       normalizeRelPath(tc.RelPath),
 		previewVP:         vp,
@@ -869,7 +870,11 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 			}
 			a.reloadTreeEntries()
 		}
-		return a, a.loadPreviewForCurrentSelection()
+		cmds := []tea.Cmd{a.loadPreviewForCurrentSelection()}
+		if a.changedOnly {
+			cmds = append(cmds, a.loadChangedSnapsCmd())
+		}
+		return a, tea.Batch(cmds...)
 
 	case config.ActionFileEnter:
 		if a.fileTreeMode {
@@ -878,7 +883,11 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 				a.fileCursor = 0
 				a.fileFilter = ""
 				a.reloadTreeEntries()
-				return a, a.loadPreviewForCurrentSelection()
+				cmds := []tea.Cmd{a.loadPreviewForCurrentSelection()}
+				if a.changedOnly {
+					cmds = append(cmds, a.loadChangedSnapsCmd())
+				}
+				return a, tea.Batch(cmds...)
 			}
 		}
 		a.focus = panePreview
@@ -1094,8 +1103,12 @@ func (a *App) loadChangedSnapsCmd() tea.Cmd {
 	reqID := a.changedReqID
 	engine := a.engine
 	tc := a.tc
+	targetRel := tc.RelPath
+	if a.fileTreeMode {
+		targetRel = a.treeRelPath
+	}
 	return func() tea.Msg {
-		vers, err := engine.FileHistory(ctx, tc, tc.RelPath, false)
+		vers, err := engine.FileHistory(ctx, tc, targetRel, false)
 		if err != nil {
 			return changedSnapsLoadedMsg{reqID: reqID, err: err}
 		}
@@ -1257,7 +1270,7 @@ func (a *App) visibleSnapshots() []core.SnapRef {
 	out := make([]core.SnapRef, 0, len(a.snapshots))
 	filter := strings.ToLower(strings.TrimSpace(a.snapFilter))
 	for _, s := range a.snapshots {
-		if a.changedOnly && len(a.changedSnapNames) > 0 && !a.changedSnapNames[s.Snapshot.Name] {
+		if a.changedOnly && a.changedSnapNames != nil && !a.changedSnapNames[s.Snapshot.Name] {
 			continue
 		}
 		if filter != "" {
