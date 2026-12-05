@@ -223,6 +223,11 @@ type App struct {
 	tmWatchCancel     context.CancelFunc
 	tmEmitCancel      context.CancelFunc
 	tmEmitDebounceID  int
+
+	// Mouse double-click tracking.
+	lastClickTime time.Time
+	lastClickPane focusPane
+	lastClickIdx  int
 }
 
 // NewApp constructs a new Bubble Tea App model.
@@ -678,6 +683,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		return a.handleKeyMsg(msg)
+
+	case tea.MouseMsg:
+		return a.handleMouseMsg(msg)
 	}
 
 	return a, nil

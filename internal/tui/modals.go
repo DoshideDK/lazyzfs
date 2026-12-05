@@ -385,22 +385,26 @@ func (a *App) updateDropModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	if key == "enter" || key == " " {
-		if a.dropModal.focusIdx == 0 {
-			a.closeModal()
-			return a, nil
-		}
-		a.dropModal.submitting = true
-		a.dropModal.err = nil
-		a.dropModal.pendingSudo = nil
-		dataset := a.dropModal.dataset
-		snapName := a.dropModal.snapName
-		engine := a.engine
-		return a, func() tea.Msg {
-			err := engine.DestroySnapshot(dataset, snapName)
-			return dropResultMsg{snapName: snapName, err: err}
-		}
+		return a.activateDropFocus()
 	}
 	return a, nil
+}
+
+func (a *App) activateDropFocus() (tea.Model, tea.Cmd) {
+	if a.dropModal.focusIdx == 0 {
+		a.closeModal()
+		return a, nil
+	}
+	a.dropModal.submitting = true
+	a.dropModal.err = nil
+	a.dropModal.pendingSudo = nil
+	dataset := a.dropModal.dataset
+	snapName := a.dropModal.snapName
+	engine := a.engine
+	return a, func() tea.Msg {
+		err := engine.DestroySnapshot(dataset, snapName)
+		return dropResultMsg{snapName: snapName, err: err}
+	}
 }
 
 func (a *App) updateRestoreModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -430,63 +434,68 @@ func (a *App) updateRestoreModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if key == "enter" || key == " " {
-		switch a.restoreModal.focusIdx {
-		case restoreFocusMode:
-			if a.restoreModal.opts.Mode == core.RestoreSoft {
-				a.restoreModal.opts.Mode = core.RestoreHard
-			} else {
-				a.restoreModal.opts.Mode = core.RestoreSoft
-			}
-			a.restoreModal.dryRunOutput = ""
-			a.restoreModal.dryRunErr = nil
-			return a, nil
-		case restoreFocusAutoSnap:
-			a.restoreModal.opts.AutoSnapshotBefore = !a.restoreModal.opts.AutoSnapshotBefore
-			return a, nil
-		case restoreFocusUseSudo:
-			a.restoreModal.opts.UseSudo = !a.restoreModal.opts.UseSudo
-			a.restoreModal.dryRunOutput = ""
-			a.restoreModal.dryRunErr = nil
-			return a, nil
-		case restoreFocusDryRun:
-			a.restoreModal.dryRunLoading = true
-			a.restoreModal.dryRunErr = nil
-			opts := a.restoreModal.opts
-			opts.DryRun = true
-			engine := a.engine
-			return a, func() tea.Msg {
-				res, err := engine.DryRunRestore(context.Background(), opts)
-				return restoreDryRunMsg{res: res, err: err}
-			}
-		case restoreFocusExecute:
-			a.restoreModal.executing = true
-			a.restoreModal.execErr = nil
-			opts := a.restoreModal.opts
-			opts.DryRun = false
-			engine := a.engine
-			if opts.UseSudo {
-				if opts.AutoSnapshotBefore && opts.Dataset != "" {
-					prefix := opts.SnapshotPrefix
-					if prefix == "" {
-						prefix = "pre-restore_"
-					}
-					snapName := prefix + time.Now().UTC().Format("20060102_150405")
-					return a, func() tea.Msg {
-						err := engine.CreateSnapshot(opts.Dataset, snapName)
-						return restorePreSnapMsg{opts: opts, snapName: snapName, err: err}
-					}
-				}
-				a.closeModal()
-				return a, execRestoreCmd(engine, opts, "")
-			}
-			return a, func() tea.Msg {
-				res, err := engine.ExecuteRestore(context.Background(), opts)
-				return restoreExecMsg{res: res, err: err}
-			}
-		case restoreFocusCancel:
-			a.closeModal()
-			return a, nil
+		return a.activateRestoreFocus()
+	}
+	return a, nil
+}
+
+func (a *App) activateRestoreFocus() (tea.Model, tea.Cmd) {
+	switch a.restoreModal.focusIdx {
+	case restoreFocusMode:
+		if a.restoreModal.opts.Mode == core.RestoreSoft {
+			a.restoreModal.opts.Mode = core.RestoreHard
+		} else {
+			a.restoreModal.opts.Mode = core.RestoreSoft
 		}
+		a.restoreModal.dryRunOutput = ""
+		a.restoreModal.dryRunErr = nil
+		return a, nil
+	case restoreFocusAutoSnap:
+		a.restoreModal.opts.AutoSnapshotBefore = !a.restoreModal.opts.AutoSnapshotBefore
+		return a, nil
+	case restoreFocusUseSudo:
+		a.restoreModal.opts.UseSudo = !a.restoreModal.opts.UseSudo
+		a.restoreModal.dryRunOutput = ""
+		a.restoreModal.dryRunErr = nil
+		return a, nil
+	case restoreFocusDryRun:
+		a.restoreModal.dryRunLoading = true
+		a.restoreModal.dryRunErr = nil
+		opts := a.restoreModal.opts
+		opts.DryRun = true
+		engine := a.engine
+		return a, func() tea.Msg {
+			res, err := engine.DryRunRestore(context.Background(), opts)
+			return restoreDryRunMsg{res: res, err: err}
+		}
+	case restoreFocusExecute:
+		a.restoreModal.executing = true
+		a.restoreModal.execErr = nil
+		opts := a.restoreModal.opts
+		opts.DryRun = false
+		engine := a.engine
+		if opts.UseSudo {
+			if opts.AutoSnapshotBefore && opts.Dataset != "" {
+				prefix := opts.SnapshotPrefix
+				if prefix == "" {
+					prefix = "pre-restore_"
+				}
+				snapName := prefix + time.Now().UTC().Format("20060102_150405")
+				return a, func() tea.Msg {
+					err := engine.CreateSnapshot(opts.Dataset, snapName)
+					return restorePreSnapMsg{opts: opts, snapName: snapName, err: err}
+				}
+			}
+			a.closeModal()
+			return a, execRestoreCmd(engine, opts, "")
+		}
+		return a, func() tea.Msg {
+			res, err := engine.ExecuteRestore(context.Background(), opts)
+			return restoreExecMsg{res: res, err: err}
+		}
+	case restoreFocusCancel:
+		a.closeModal()
+		return a, nil
 	}
 	return a, nil
 }

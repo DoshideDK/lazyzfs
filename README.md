@@ -68,6 +68,7 @@ make deploy HOST=truenas
 | | `H` | 进入选中文件的单文件历史视图（按 `b` 切换对比 Live / 上一版） |
 | | `r` / `e` / `y` | 恢复选中项 / `nvim -d` 交互合并 / `yazi` 打开 |
 | **Preview** | `v` / `z` | 切换 Diff 与原文视图 / 全屏缩放 |
+| **鼠标** | 单击 / 双击 / 滚轮 | 点击切面板并选中行、悬停滚轮滚动（`Shift+滚轮` 横向滚动预览）、双击展开目录/缩放预览/聚焦 Yazi、弹窗点击按钮或外部关闭（`ui.mouse = false` 可关闭） |
 
 ### 3. Time Machine 嵌入式 Yazi 模式（`lazyzfs tm` / `ztm`）
 
