@@ -2,11 +2,13 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
@@ -295,5 +297,104 @@ func TestCoalesceDiffEntriesMergesADAndDropsParentDirNoise(t *testing.T) {
 	}
 	if got[1].Kind != backend.DiffModified || got[1].RelPath != "/test/sub/edited.txt" {
 		t.Fatalf("expected A+D coalesced to M for edited.txt, got %+v", got[1])
+	}
+}
+
+func TestWalkFallbackSkipsByteReadAcrossDifferentInodesWithSameMetadata(t *testing.T) {
+	dir := t.TempDir()
+	snapDir := filepath.Join(dir, ".zfs", "snapshot", "s1")
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	snapFile := filepath.Join(snapDir, "same.dat")
+	liveFile := filepath.Join(dir, "same.dat")
+	// Separate inodes (simulating cross-mount st_dev difference on ZFS), identical size/mtime/mode.
+	if err := os.WriteFile(snapFile, []byte("aaaa"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(liveFile, []byte("aaaa"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(snapFile, ts, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(liveFile, ts, ts); err != nil {
+		t.Fatal(err)
+	}
+
+	tc := TargetContext{
+		Dataset:    "tank/test",
+		Mountpoint: dir,
+		RelPath:    "",
+		LivePath:   dir,
+		IsDir:      true,
+	}
+
+	entries, usedFallback, err := DiffDirectory(context.Background(), nil, tc, "s1", "")
+	if err != nil {
+		t.Fatalf("DiffDirectory walk fallback: %v", err)
+	}
+	if !usedFallback {
+		t.Fatalf("expected usedFallback=true")
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 diff entries for identical metadata files, got %+v", entries)
+	}
+
+	hasChanges, err := dirHasChanges(context.Background(), nil, tc, "s1", "")
+	if err != nil {
+		t.Fatalf("dirHasChanges: %v", err)
+	}
+	if hasChanges {
+		t.Fatalf("expected dirHasChanges=false")
+	}
+
+	// Modify live file size/mtime -> dirHasChanges should immediately detect change.
+	if err := os.WriteFile(liveFile, []byte("aaaa-modified"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hasChanges, err = dirHasChanges(context.Background(), nil, tc, "s1", "")
+	if err != nil {
+		t.Fatalf("dirHasChanges after edit: %v", err)
+	}
+	if !hasChanges {
+		t.Fatalf("expected dirHasChanges=true after edit")
+	}
+}
+
+func TestRenderFileDiffLargeTextFast(t *testing.T) {
+	dir := t.TempDir()
+	var b1, b2 strings.Builder
+	for i := 0; i < 15000; i++ {
+		line := fmt.Sprintf("line-%06d: some payload text for diff benchmark\n", i)
+		b1.WriteString(line)
+		if i == 7500 {
+			b2.WriteString("line-007500: MODIFIED payload text\n")
+		} else {
+			b2.WriteString(line)
+		}
+	}
+	f1 := filepath.Join(dir, "a.txt")
+	f2 := filepath.Join(dir, "b.txt")
+	if err := os.WriteFile(f1, []byte(b1.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, []byte(b2.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	res, err := RenderFileDiff(context.Background(), f1, f2, DiffModeUnified, "builtin")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RenderFileDiff large text: %v", err)
+	}
+	if res.LinesAdded != 1 || res.LinesDel != 1 {
+		t.Fatalf("expected +1 -1, got +%d -%d", res.LinesAdded, res.LinesDel)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("large 15k-line diff took too long: %v", elapsed)
 	}
 }

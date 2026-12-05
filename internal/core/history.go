@@ -229,8 +229,8 @@ func computeAdjacentDirChanges(
 	}
 
 	workers := boundedWorkerCount(len(pending))
-	if workers > 8 {
-		workers = 8
+	if workers > 4 {
+		workers = 4
 	}
 	jobs := make(chan diffJob, len(pending))
 	for _, j := range pending {
@@ -247,13 +247,13 @@ func computeAdjacentDirChanges(
 				if ctx.Err() != nil {
 					return
 				}
-				entries, _, err := DiffDirectory(ctx, b, dirTC, snaps[j.olderIdx].Name, snaps[j.newerIdx].Name)
+				hasDiff, err := dirHasChanges(ctx, b, dirTC, snaps[j.olderIdx].Name, snaps[j.newerIdx].Name)
 				if err != nil {
 					// On unexpected error, keep the snapshot visible rather than silently hiding it.
 					changed[j.newerIdx] = true
 					continue
 				}
-				changed[j.newerIdx] = len(entries) > 0
+				changed[j.newerIdx] = hasDiff
 			}
 		}()
 	}

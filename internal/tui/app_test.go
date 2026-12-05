@@ -824,3 +824,52 @@ func TestSetCWDFileOnQuit(t *testing.T) {
 		t.Fatalf("cwdFile2 content = %q, want %q", string(data2), "/home/dk/proj")
 	}
 }
+
+func TestNonBlockingChangedOnlyAndDiffCache(t *testing.T) {
+	eng := newStubEngine()
+	app := NewApp(eng, config.DefaultConfig(), testTargetDir())
+	app.debounceDelay = 0
+
+	// Step 1: Load snapshots only (do not run background changed-only cmd yet).
+	snapsMsg := app.Init()()
+	_, nextCmd := app.Update(snapsMsg)
+
+	// Non-blocking: all 3 snapshots should already be visible while changedLoading is true!
+	if !app.changedLoading {
+		t.Fatalf("expected changedLoading=true while background filter is pending")
+	}
+	if got := len(app.visibleSnapshots()); got != 3 {
+		t.Fatalf("expected all 3 snapshots visible immediately before filter completes, got %d", got)
+	}
+	if !strings.Contains(app.View(), "filtering") {
+		t.Errorf("expected Snapshots pane title to indicate filtering in progress")
+	}
+
+	// Step 2: Finish initial batch (both HEAD diff and changed-only filter).
+	runCmd(app, nextCmd)
+	if app.changedLoading {
+		t.Fatalf("expected changedLoading=false after batch completes")
+	}
+	if got := len(app.visibleSnapshots()); got != 2 {
+		t.Fatalf("expected 2 changed snapshots after filter completes, got %d", got)
+	}
+	if len(eng.diffCalls) != 1 {
+		t.Fatalf("expected exactly 1 DiffDirectory call on initial load (preserved HEAD selection), got %d: %v", len(eng.diffCalls), eng.diffCalls)
+	}
+
+	// Step 3: Move down to HEAD~2 (1 new diff call), then move back up to HEAD (must hit cache -> 0 new diff calls).
+	runCmd(app, sendKey(app, "j"))
+	if len(eng.diffCalls) != 2 {
+		t.Fatalf("expected 2 diffCalls after moving to HEAD~2, got %d", len(eng.diffCalls))
+	}
+	runCmd(app, sendKey(app, "k"))
+	if len(eng.diffCalls) != 2 {
+		t.Fatalf("expected cache hit on returning to HEAD (still 2 diffCalls), got %d", len(eng.diffCalls))
+	}
+
+	// Step 4: Refresh ('R') clears caches and triggers a fresh DiffDirectory call.
+	runCmd(app, sendKey(app, "R"))
+	if len(eng.diffCalls) != 3 {
+		t.Fatalf("expected cache cleared on refresh (3 diffCalls), got %d", len(eng.diffCalls))
+	}
+}

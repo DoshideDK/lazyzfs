@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -326,5 +327,96 @@ func TestRealBackendAlwaysSudo(t *testing.T) {
 	}
 	if len(calls) != 1 || calls[0] != "sudo -n zfs destroy zpool/app@old_snap" {
 		t.Fatalf("expected direct sudo -n zfs destroy, got %v", calls)
+	}
+}
+
+func TestRealBackendMountpointAndAutoSudoCaching(t *testing.T) {
+	var getCalls int
+	var zfsDiffCalls int
+	var sudoDiffCalls int
+
+	rb := &RealBackend{
+		ZFSSudo: "auto",
+		runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+			if name == "zfs" && len(args) >= 1 && args[0] == "get" {
+				getCalls++
+				return []byte("/mnt/app\n"), nil, nil
+			}
+			if name == "zfs" && len(args) >= 1 && args[0] == "diff" {
+				zfsDiffCalls++
+				return nil, []byte("Unable to obtain diffs: permission denied\n"), errors.New("exit status 1")
+			}
+			if name == "sudo" && len(args) >= 3 && args[0] == "-n" && args[1] == "zfs" && args[2] == "diff" {
+				sudoDiffCalls++
+				return []byte("M\t/mnt/app/a.txt\n"), nil, nil
+			}
+			return nil, nil, errors.New("unexpected command")
+		},
+	}
+
+	if _, err := rb.DiffSnapshots("zpool/app", "s1", "s2"); err != nil {
+		t.Fatalf("first DiffSnapshots failed: %v", err)
+	}
+	if _, err := rb.DiffSnapshots("zpool/app", "s2", "s3"); err != nil {
+		t.Fatalf("second DiffSnapshots failed: %v", err)
+	}
+
+	if getCalls != 1 {
+		t.Fatalf("expected mountpoint lookup to be cached (1 zfs get), got %d", getCalls)
+	}
+	if zfsDiffCalls != 1 {
+		t.Fatalf("expected auto sudo to be cached after first fallback (1 unprivileged zfs diff), got %d", zfsDiffCalls)
+	}
+	if sudoDiffCalls != 2 {
+		t.Fatalf("expected 2 sudo zfs diff calls, got %d", sudoDiffCalls)
+	}
+}
+
+func TestRealBackendDiffSnapshotsContextCanceled(t *testing.T) {
+	called := false
+	rb := &RealBackend{
+		runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+			called = true
+			return nil, nil, nil
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := rb.DiffSnapshotsContext(ctx, "zpool/app", "s1", "s2"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if called {
+		t.Fatalf("expected command not to be invoked on already-canceled context")
+	}
+}
+
+func TestRealBackendHasChangesContext(t *testing.T) {
+	rb := &RealBackend{
+		runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+			if name == "zfs" && len(args) >= 1 && args[0] == "get" {
+				return []byte("/mnt/app\n"), nil, nil
+			}
+			return []byte("M\t/mnt/app/sub\n+\t/mnt/app/other/file.txt\n"), nil, nil
+		},
+	}
+
+	// Only M /mnt/app/sub (directory mtime noise) and /mnt/app/other/file.txt exist;
+	// checking /sub as a directory should report false.
+	changed, err := rb.HasChangesContext(context.Background(), "zpool/app", "s1", "s2", "/sub", true)
+	if err != nil {
+		t.Fatalf("HasChangesContext(/sub): %v", err)
+	}
+	if changed {
+		t.Fatalf("expected false for /sub when only M /sub noise and /other/file.txt exist")
+	}
+
+	// Checking /other should report true.
+	changed, err = rb.HasChangesContext(context.Background(), "zpool/app", "s1", "s2", "/other", true)
+	if err != nil {
+		t.Fatalf("HasChangesContext(/other): %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected true for /other")
 	}
 }

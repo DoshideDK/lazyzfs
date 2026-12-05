@@ -103,16 +103,17 @@ type Backend interface {
 
 ### 4.3 高性能历史去重与差异策略
 
-1. **单文件历史（Time Machine / GitHub File History）**
-   - 并发对每个快照中的 `<mountpoint>/.zfs/snapshot/<snap><relPath>` 执行 `os.Lstat`。
-   - 利用 ZFS COW 特性（未修改文件共享 `Ino` / `Mtime` / `Size`），折叠连续元数据一致的快照。
-   - 结果标记：`Modified`、`Created`、`Deleted`、`Recreated`，并记录相邻版本体积变化（`+1.2 KB`）。
-2. **目录变更列表**
-   - **快路径**：调用 `Backend.DiffSnapshots`（`zfs diff`），O(变更数) 获取结果并按 `RelPath` 前缀过滤。
-   - **降级路径**：当 `zfs diff` 返回权限不足（未配置 `zfs allow`）时，自动降级为针对 `RelPath` 子树的异步并行 walk（比对 `Size` + `Mtime` + `Mode`），保证无 root 也能完整使用。
+1. **单文件 / 目录历史去重（Time Machine / GitHub File History）**
+   - 单文件：并发对每个快照中的 `<mountpoint>/.zfs/snapshot/<snap><relPath>` 执行 `os.Lstat`，利用 ZFS COW 特性折叠连续元数据一致的快照，标记 `Modified`、`Created`、`Deleted` 并计算体积变化。
+   - 目录（`changed-only` 过滤）：并发检测相邻快照对。快路径通过 `HasChangesContext` 流式读取 `zfs diff -H` 输出，**一旦在目标子树下命中首条变更立即终止子进程早停返回**；降级路径同样支持早停并发目录树比对。
+2. **目录变更列表与缓存**
+   - **快路径**：通过 `DiffSnapshotsContext` 调用 `zfs diff -H`（支持 `context.Context` 随时取消），O(变更数) 获取结果并按 `RelPath` 前缀过滤；`RealBackend` 缓存 `dataset -> mountpoint` 与 `auto` sudo 提权状态，避免重复 fork。
+   - **降级路径**：当 `zfs diff` 返回权限不足（未配置 `zfs allow`）时，自动降级为针对 `RelPath` 子树的**并发锁步目录比对**（基于 `os.ReadDir` 归并 + `Mode`/`Size`/`ModTime` 元数据判定，不跨快照全量读盘）。
+   - **TUI 非阻塞交互**：默认开启 `changed-only` 时不再阻塞界面，先立即展示全部快照并加载 `HEAD` diff，后台算完变更集合后无缝收起未变更快照并保持当前选中；配合 75ms 光标防抖与会话级 diff / changed-set 内存缓存（刷新或快照变更时清空）。
 3. **Diff 渲染管线**
-   - 默认调用内置 unified diff 渲染彩色输出（零外部依赖）。
-   - 若用户配置或系统存在 `delta` / `difft`，通过 pipe 渲染 ANSI 输出直接塞入 viewport，支持水平/垂直滚动。
+   - 先读取前 8 KiB 进行二进制早退嗅探，避免大二进制文件触发完整读取。
+   - 文本 unified diff 优先调用系统 `diff -u`（Myers 算法，支持 `context` 取消），不可用或超限时自动降级为内置纯 Go `go-difflib`（带最大行数保护）。
+   - 若用户配置或系统存在 `delta` / `difft`，缓存二进制路径并通过 pipe 渲染 ANSI 输出（`difft` 直接运行，跳过 unified diff 计算）。
 
 ### 4.4 安全恢复机制（对应 `zr`）
 

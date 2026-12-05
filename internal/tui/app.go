@@ -43,16 +43,37 @@ type snapshotsLoadedMsg struct {
 }
 
 type changedSnapsLoadedMsg struct {
-	reqID   int
-	snapSet map[string]bool
-	err     error
+	reqID     int
+	targetRel string
+	snapSet   map[string]bool
+	err       error
 }
 
 type diffLoadedMsg struct {
 	reqID        int
+	fromSnap     string
+	toSnap       string
 	entries      []backend.DiffEntry
 	usedFallback bool
 	err          error
+}
+
+type diffDebounceMsg struct {
+	id int
+}
+
+type previewDebounceMsg struct {
+	id int
+}
+
+type diffCacheKey struct {
+	fromSnap string
+	toSnap   string
+}
+
+type diffCacheEntry struct {
+	entries      []backend.DiffEntry
+	usedFallback bool
 }
 
 type previewLoadedMsg struct {
@@ -112,12 +133,22 @@ type App struct {
 	pinnedBaseLabel  string
 
 	diffEntries  []backend.DiffEntry
+	diffLoading  bool
 	usedFallback bool
 	fileCursor   int
 	fileTreeMode bool
 	treeRelPath  string
 	treeEntries  []treeEntry
 	treeErr      error
+
+	// In-memory session caches (cleared on refresh / snapshot mutations).
+	diffCache        map[diffCacheKey]diffCacheEntry
+	changedSnapCache map[string]map[string]bool
+
+	// Cursor navigation debounce.
+	debounceDelay     time.Duration
+	diffDebounceID    int
+	previewDebounceID int
 
 	// Shell cd wrapper output file.
 	cwdFile string
@@ -198,6 +229,9 @@ func NewApp(engine core.Engine, cfg *config.Config, tc core.TargetContext) *App 
 		changedOnly:       true,
 		searchInput:       si,
 		treeRelPath:       normalizeRelPath(tc.RelPath),
+		diffCache:         make(map[diffCacheKey]diffCacheEntry),
+		changedSnapCache:  make(map[string]map[string]bool),
+		debounceDelay:     75 * time.Millisecond,
 		previewVP:         vp,
 		previewMode:       core.DiffModeUnified,
 		historyRelPath:    historyRelPath,
@@ -254,6 +288,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 
+	case diffDebounceMsg:
+		if msg.id == a.diffDebounceID {
+			return a, a.loadDiffForSelectedSnap()
+		}
+		return a, nil
+
+	case previewDebounceMsg:
+		if msg.id == a.previewDebounceID {
+			return a, a.loadPreviewForCurrentSelection()
+		}
+		return a, nil
+
 	case snapshotsLoadedMsg:
 		if msg.reqID != a.snapReqID {
 			return a, nil
@@ -276,15 +322,34 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		var cmds []tea.Cmd
-		if a.changedOnly {
+		if len(a.snapshots) == 0 {
 			a.changedSnapNames = nil
-			a.changedLoading = true
-			cmds = append(cmds, a.loadChangedSnapsCmd())
-		} else if len(a.visibleSnapshots()) > 0 {
+			a.changedLoading = false
+			a.diffEntries = nil
+			a.diffLoading = false
+			a.previewVP.SetContent(dimStyle.Render("No snapshots found for this path."))
+			return a, nil
+		}
+		// Non-blocking changed-only filter: show all snapshots and load HEAD diff immediately,
+		// while computing the changed snapshot set in the background.
+		if a.changedOnly {
+			targetRel := a.changedFilterTargetRel()
+			if cached, ok := a.changedSnapCache[targetRel]; ok {
+				a.changedSnapNames = cached
+				a.changedLoading = false
+				a.clampSnapCursor()
+			} else {
+				a.changedSnapNames = nil
+				a.changedLoading = true
+				cmds = append(cmds, a.loadChangedSnapsCmd())
+			}
+		}
+		if len(a.visibleSnapshots()) > 0 {
 			cmds = append(cmds, a.loadDiffForSelectedSnap())
 		} else {
 			a.diffEntries = nil
-			a.previewVP.SetContent(dimStyle.Render("No snapshots found for this path."))
+			a.diffLoading = false
+			a.previewVP.SetContent(dimStyle.Render("No changed snapshots for this directory. Press 'f' to view all."))
 		}
 		return a, tea.Batch(cmds...)
 
@@ -297,23 +362,45 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !errors.Is(msg.err, context.Canceled) {
 				a.statusErr = fmt.Sprintf("filter changed snapshots: %v", msg.err)
 			}
-			// Fall back to empty filter map on error so UI doesn't stay stuck loading.
+			// Keep showing all snapshots on error so UI remains usable.
 			a.changedSnapNames = nil
-			return a, a.loadDiffForSelectedSnap()
+			return a, nil
 		}
+		prevSnapName := ""
+		if cur, ok := a.selectedSnapshot(); ok {
+			prevSnapName = cur.Snapshot.Name
+		}
+		if a.changedSnapCache == nil {
+			a.changedSnapCache = make(map[string]map[string]bool)
+		}
+		a.changedSnapCache[msg.targetRel] = msg.snapSet
 		a.changedSnapNames = msg.snapSet
-		a.clampSnapCursor()
-		if len(a.visibleSnapshots()) == 0 {
+
+		visible := a.visibleSnapshots()
+		if len(visible) == 0 {
+			a.snapCursor = 0
 			a.diffEntries = nil
+			a.diffLoading = false
 			a.previewVP.SetContent(dimStyle.Render("No changed snapshots for this directory. Press 'f' to view all."))
 			return a, nil
 		}
+		// Preserve selection seamlessly if the currently selected snapshot is still visible.
+		if prevSnapName != "" {
+			for i, s := range visible {
+				if s.Snapshot.Name == prevSnapName {
+					a.snapCursor = i
+					return a, nil
+				}
+			}
+		}
+		a.clampSnapCursor()
 		return a, a.loadDiffForSelectedSnap()
 
 	case diffLoadedMsg:
 		if msg.reqID != a.diffReqID {
 			return a, nil
 		}
+		a.diffLoading = false
 		if msg.err != nil {
 			if !errors.Is(msg.err, context.Canceled) {
 				a.statusErr = fmt.Sprintf("diff directory: %v", msg.err)
@@ -321,6 +408,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.statusErr = ""
+		if a.diffCache == nil {
+			a.diffCache = make(map[diffCacheKey]diffCacheEntry)
+		}
+		a.diffCache[diffCacheKey{fromSnap: msg.fromSnap, toSnap: msg.toSnap}] = diffCacheEntry{
+			entries:      msg.entries,
+			usedFallback: msg.usedFallback,
+		}
 		a.diffEntries = msg.entries
 		a.usedFallback = msg.usedFallback
 		if a.fileTreeMode {
@@ -759,10 +853,21 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 	case config.ActionSnapToggleChangedOnly:
 		a.changedOnly = !a.changedOnly
 		if a.changedOnly {
+			targetRel := a.changedFilterTargetRel()
+			if cached, ok := a.changedSnapCache[targetRel]; ok {
+				a.changedSnapNames = cached
+				a.changedLoading = false
+				a.statusMsg = "Filter: changed-only snapshots"
+				a.clampSnapCursor()
+				return a, a.loadDiffForSelectedSnap()
+			}
 			a.changedSnapNames = nil
 			a.changedLoading = true
 			a.statusMsg = "Filter: changed-only snapshots"
 			return a, a.loadChangedSnapsCmd()
+		}
+		if a.changedCancel != nil {
+			a.changedCancel()
 		}
 		a.changedLoading = false
 		a.statusMsg = "Filter: all snapshots"
@@ -885,7 +990,9 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 		}
 		cmds := []tea.Cmd{a.loadPreviewForCurrentSelection()}
 		if a.changedOnly {
-			cmds = append(cmds, a.loadChangedSnapsCmd())
+			if cmd := a.triggerChangedSnapsFilter(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
 		}
 		return a, tea.Batch(cmds...)
 
@@ -898,7 +1005,9 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 				a.reloadTreeEntries()
 				cmds := []tea.Cmd{a.loadPreviewForCurrentSelection()}
 				if a.changedOnly {
-					cmds = append(cmds, a.loadChangedSnapsCmd())
+					if cmd := a.triggerChangedSnapsFilter(); cmd != nil {
+						cmds = append(cmds, cmd)
+					}
 				}
 				return a, tea.Batch(cmds...)
 			}
@@ -956,7 +1065,7 @@ func (a *App) moveCursor(delta int) tea.Cmd {
 		next := clampInt(a.historyCursor+delta, 0, len(vers)-1)
 		if next != a.historyCursor {
 			a.historyCursor = next
-			return a.loadPreviewForCurrentSelection()
+			return a.schedulePreviewLoad()
 		}
 		return nil
 	}
@@ -969,7 +1078,7 @@ func (a *App) moveCursor(delta int) tea.Cmd {
 		next := clampInt(a.snapCursor+delta, 0, len(snaps)-1)
 		if next != a.snapCursor {
 			a.snapCursor = next
-			return a.loadDiffForSelectedSnap()
+			return a.scheduleDiffLoad()
 		}
 	case paneFiles:
 		n := a.visibleFileCount()
@@ -979,7 +1088,7 @@ func (a *App) moveCursor(delta int) tea.Cmd {
 		next := clampInt(a.fileCursor+delta, 0, n-1)
 		if next != a.fileCursor {
 			a.fileCursor = next
-			return a.loadPreviewForCurrentSelection()
+			return a.schedulePreviewLoad()
 		}
 	}
 	return nil
@@ -1005,7 +1114,7 @@ func (a *App) jumpCursor(top bool) tea.Cmd {
 		}
 		if target != a.historyCursor {
 			a.historyCursor = target
-			return a.loadPreviewForCurrentSelection()
+			return a.schedulePreviewLoad()
 		}
 		return nil
 	}
@@ -1021,7 +1130,7 @@ func (a *App) jumpCursor(top bool) tea.Cmd {
 		}
 		if target != a.snapCursor {
 			a.snapCursor = target
-			return a.loadDiffForSelectedSnap()
+			return a.scheduleDiffLoad()
 		}
 	case paneFiles:
 		n := a.visibleFileCount()
@@ -1034,7 +1143,7 @@ func (a *App) jumpCursor(top bool) tea.Cmd {
 		}
 		if target != a.fileCursor {
 			a.fileCursor = target
-			return a.loadPreviewForCurrentSelection()
+			return a.schedulePreviewLoad()
 		}
 	}
 	return nil
@@ -1083,7 +1192,32 @@ func (a *App) cancelAll() {
 	}
 }
 
+func (a *App) clearCaches() {
+	a.diffCache = make(map[diffCacheKey]diffCacheEntry)
+	a.changedSnapCache = make(map[string]map[string]bool)
+}
+
+func (a *App) changedFilterTargetRel() string {
+	if a.fileTreeMode {
+		return a.treeRelPath
+	}
+	return a.tc.RelPath
+}
+
+func (a *App) triggerChangedSnapsFilter() tea.Cmd {
+	targetRel := a.changedFilterTargetRel()
+	if cached, ok := a.changedSnapCache[targetRel]; ok {
+		a.changedSnapNames = cached
+		a.changedLoading = false
+		a.clampSnapCursor()
+		return nil
+	}
+	a.changedLoading = true
+	return a.loadChangedSnapsCmd()
+}
+
 func (a *App) refreshCurrentViewCmd() tea.Cmd {
+	a.clearCaches()
 	if a.view == viewHistory {
 		return a.loadHistoryCmd(a.historyRelPath)
 	}
@@ -1116,27 +1250,66 @@ func (a *App) loadChangedSnapsCmd() tea.Cmd {
 	reqID := a.changedReqID
 	engine := a.engine
 	tc := a.tc
-	targetRel := tc.RelPath
-	if a.fileTreeMode {
-		targetRel = a.treeRelPath
-	}
+	targetRel := a.changedFilterTargetRel()
 	return func() tea.Msg {
 		vers, err := engine.FileHistory(ctx, tc, targetRel, false)
 		if err != nil {
-			return changedSnapsLoadedMsg{reqID: reqID, err: err}
+			return changedSnapsLoadedMsg{reqID: reqID, targetRel: targetRel, err: err}
 		}
 		set := make(map[string]bool, len(vers))
 		for _, v := range vers {
 			set[v.SnapRef.Snapshot.Name] = true
 		}
-		return changedSnapsLoadedMsg{reqID: reqID, snapSet: set}
+		return changedSnapsLoadedMsg{reqID: reqID, targetRel: targetRel, snapSet: set}
 	}
+}
+
+func (a *App) scheduleDiffLoad() tea.Cmd {
+	snap, ok := a.selectedSnapshot()
+	if !ok {
+		return a.loadDiffForSelectedSnap()
+	}
+	if a.fileTreeMode {
+		a.reloadTreeEntries()
+	}
+	// Cache hit: apply immediately without debounce delay.
+	key := diffCacheKey{fromSnap: snap.Snapshot.Name, toSnap: a.pinnedBaseSnap}
+	if _, cached := a.diffCache[key]; cached || a.debounceDelay <= 0 {
+		return a.loadDiffForSelectedSnap()
+	}
+	if a.diffCancel != nil {
+		a.diffCancel()
+	}
+	a.diffLoading = true
+	a.diffDebounceID++
+	id := a.diffDebounceID
+	delay := a.debounceDelay
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return diffDebounceMsg{id: id}
+	})
+}
+
+func (a *App) schedulePreviewLoad() tea.Cmd {
+	if a.debounceDelay <= 0 {
+		return a.loadPreviewForCurrentSelection()
+	}
+	if a.previewCancel != nil {
+		a.previewCancel()
+	}
+	a.previewLoading = true
+	a.previewDebounceID++
+	id := a.previewDebounceID
+	delay := a.debounceDelay
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return previewDebounceMsg{id: id}
+	})
 }
 
 func (a *App) loadDiffForSelectedSnap() tea.Cmd {
 	snap, ok := a.selectedSnapshot()
 	if !ok {
 		a.diffEntries = nil
+		a.diffLoading = false
 		a.treeEntries = nil
 		a.treeErr = nil
 		a.previewVP.SetContent(dimStyle.Render("No snapshot selected."))
@@ -1145,22 +1318,42 @@ func (a *App) loadDiffForSelectedSnap() tea.Cmd {
 	if a.fileTreeMode {
 		a.reloadTreeEntries()
 	}
+	fromSnap := snap.Snapshot.Name
+	toSnap := a.pinnedBaseSnap
+	key := diffCacheKey{fromSnap: fromSnap, toSnap: toSnap}
+	if cached, ok := a.diffCache[key]; ok {
+		if a.diffCancel != nil {
+			a.diffCancel()
+		}
+		a.diffReqID++
+		a.diffLoading = false
+		a.statusErr = ""
+		a.diffEntries = cached.entries
+		a.usedFallback = cached.usedFallback
+		if a.fileTreeMode {
+			a.reloadTreeEntries()
+		} else {
+			a.fileCursor = 0
+		}
+		return a.loadPreviewForCurrentSelection()
+	}
 	if a.diffCancel != nil {
 		a.diffCancel()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.diffCancel = cancel
 	a.diffReqID++
+	a.diffLoading = true
 	reqID := a.diffReqID
 	engine := a.engine
 	tc := a.tc
-	fromSnap := snap.Snapshot.Name
-	toSnap := a.pinnedBaseSnap
 
 	return func() tea.Msg {
 		entries, usedFallback, err := engine.DiffDirectory(ctx, tc, fromSnap, toSnap)
 		return diffLoadedMsg{
 			reqID:        reqID,
+			fromSnap:     fromSnap,
+			toSnap:       toSnap,
 			entries:      entries,
 			usedFallback: usedFallback,
 			err:          err,
@@ -1280,9 +1473,6 @@ func (a *App) loadPreviewForCurrentSelection() tea.Cmd {
 // Selection & filtering helpers.
 
 func (a *App) visibleSnapshots() []core.SnapRef {
-	if a.changedOnly && a.changedLoading {
-		return nil
-	}
 	out := make([]core.SnapRef, 0, len(a.snapshots))
 	filter := strings.ToLower(strings.TrimSpace(a.snapFilter))
 	for _, s := range a.snapshots {
@@ -1673,7 +1863,11 @@ func (a *App) renderSnapshotsPane(width, height int) string {
 	snaps := a.visibleSnapshots()
 	titleText := "[1]-Snapshots"
 	if a.changedOnly {
-		titleText += " (changed)"
+		if a.changedLoading {
+			titleText += " (filtering…)"
+		} else {
+			titleText += " (changed)"
+		}
 	} else {
 		titleText += " (all)"
 	}
@@ -1682,10 +1876,12 @@ func (a *App) renderSnapshotsPane(width, height int) string {
 	}
 
 	var lines []string
-	if a.changedOnly && a.changedLoading {
-		lines = append(lines, dimStyle.Render(" Filtering changed snapshots…"))
-	} else if len(snaps) == 0 {
-		lines = append(lines, dimStyle.Render(" (no snapshots)"))
+	if len(snaps) == 0 {
+		if a.changedOnly && a.changedLoading {
+			lines = append(lines, dimStyle.Render(" Filtering changed snapshots…"))
+		} else {
+			lines = append(lines, dimStyle.Render(" (no snapshots)"))
+		}
 	} else {
 		start, end := visibleWindow(a.snapCursor, len(snaps), innerH)
 		dateFmt := a.cfg.UI.DateFormat
@@ -1773,6 +1969,9 @@ func (a *App) renderFilesPane(width, height int) string {
 		entries := a.visibleDiffEntries()
 		total = len(entries)
 		titleText = "[2]-Files [Changed]"
+		if a.diffLoading {
+			titleText += " …"
+		}
 	}
 	if a.fileFilter != "" {
 		titleText += fmt.Sprintf(" /%s", a.fileFilter)
@@ -1825,7 +2024,11 @@ func (a *App) renderFilesPane(width, height int) string {
 	} else {
 		entries := a.visibleDiffEntries()
 		if len(entries) == 0 {
-			lines = append(lines, dimStyle.Render(" (no changes)"))
+			if a.diffLoading {
+				lines = append(lines, dimStyle.Render(" Loading diff…"))
+			} else {
+				lines = append(lines, dimStyle.Render(" (no changes)"))
+			}
 		} else {
 			start, end := visibleWindow(a.fileCursor, len(entries), innerH)
 			for i := start; i < end; i++ {
