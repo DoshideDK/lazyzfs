@@ -110,22 +110,23 @@ func buildTimelineCommand(exePath string, clientID uint64, absTarget string, opt
 }
 
 func launchInCurrentTmux(absTarget, timelineCmd, yaziCmd string, width int) error {
-	// Open a dedicated window in the current tmux session.
+	// Open a dedicated window in the current tmux session and capture the immutable pane ID (%N),
+	// which works regardless of user base-index, pane-base-index, or rename hooks.
 	winName := "time-machine"
-	out, err := exec.Command("tmux", "new-window", "-P", "-F", "#{window_id}", "-n", winName, "-c", absTarget, timelineCmd).CombinedOutput()
+	out, err := exec.Command("tmux", "new-window", "-P", "-F", "#{pane_id}", "-n", winName, "-c", absTarget, timelineCmd).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("tmux new-window: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	winID := strings.TrimSpace(string(out))
+	leftPaneID := strings.TrimSpace(string(out))
 
 	// Split horizontally to the right for native Yazi (100 - width percent).
 	rightPct := 100 - width
-	if out, err := exec.Command("tmux", "split-window", "-h", "-t", winID, "-p", strconv.Itoa(rightPct), "-c", absTarget, yaziCmd).CombinedOutput(); err != nil {
+	if out, err := exec.Command("tmux", "split-window", "-h", "-t", leftPaneID, "-p", strconv.Itoa(rightPct), "-c", absTarget, yaziCmd).CombinedOutput(); err != nil {
 		return fmt.Errorf("tmux split-window: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
 	// Focus left timeline pane initially so user can immediately scroll snapshots.
-	_ = exec.Command("tmux", "select-pane", "-t", winID+".0").Run()
+	_ = exec.Command("tmux", "select-pane", "-t", leftPaneID).Run()
 	return nil
 }
 
@@ -133,33 +134,40 @@ func launchStandaloneTmux(absTarget, timelineCmd, yaziCmd string, width int, cli
 	session := fmt.Sprintf("ztm-%d", clientID)
 	rightPct := 100 - width
 
-	// Create detached session with left timeline pane.
-	if out, err := exec.Command("tmux", "new-session", "-d", "-s", session, "-c", absTarget, timelineCmd).CombinedOutput(); err != nil {
+	// Create detached session and capture immutable session_id ($N) and pane_id (%M).
+	// Using IDs avoids breakage from user session-created rename hooks or pane-base-index != 0.
+	out, err := exec.Command("tmux", "new-session", "-d", "-P", "-F", "#{session_id}\t#{pane_id}", "-s", session, "-c", absTarget, timelineCmd).CombinedOutput()
+	if err != nil {
 		return fmt.Errorf("tmux new-session: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
+	parts := strings.Split(strings.TrimSpace(string(out)), "\t")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return fmt.Errorf("unexpected tmux new-session output: %q", strings.TrimSpace(string(out)))
+	}
+	sessionID, leftPaneID := parts[0], parts[1]
 
 	// Hide tmux status bar and enable mouse so it feels like a single native TUI app.
-	_ = exec.Command("tmux", "set-option", "-t", session, "status", "off").Run()
-	_ = exec.Command("tmux", "set-option", "-t", session, "mouse", "on").Run()
+	_ = exec.Command("tmux", "set-option", "-t", sessionID, "status", "off").Run()
+	_ = exec.Command("tmux", "set-option", "-t", sessionID, "mouse", "on").Run()
 
 	// Split right pane for native Yazi.
-	if out, err := exec.Command("tmux", "split-window", "-h", "-t", session, "-p", strconv.Itoa(rightPct), "-c", absTarget, yaziCmd).CombinedOutput(); err != nil {
-		_ = exec.Command("tmux", "kill-session", "-t", session).Run()
+	if out, err := exec.Command("tmux", "split-window", "-h", "-t", leftPaneID, "-p", strconv.Itoa(rightPct), "-c", absTarget, yaziCmd).CombinedOutput(); err != nil {
+		_ = exec.Command("tmux", "kill-session", "-t", sessionID).Run()
 		return fmt.Errorf("tmux split-window: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
 	// Focus left timeline pane initially.
-	_ = exec.Command("tmux", "select-pane", "-t", session+":0.0").Run()
+	_ = exec.Command("tmux", "select-pane", "-t", leftPaneID).Run()
 
 	// Attach interactively to the temporary session.
-	attach := exec.Command("tmux", "attach-session", "-t", session)
+	attach := exec.Command("tmux", "attach-session", "-t", sessionID)
 	attach.Stdin = os.Stdin
 	attach.Stdout = os.Stdout
 	attach.Stderr = os.Stderr
-	err := attach.Run()
+	err = attach.Run()
 
 	// Clean up session if still lingering.
-	_ = exec.Command("tmux", "kill-session", "-t", session).Run()
+	_ = exec.Command("tmux", "kill-session", "-t", sessionID).Run()
 	return err
 }
 
