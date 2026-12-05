@@ -1553,13 +1553,13 @@ func (a *App) leftWidth() int {
 func (a *App) resizeViewport() {
 	bodyH := a.bodyHeight()
 	if a.fullscreenPreview {
-		a.previewVP.Width = maxInt(a.width-4, 20)
-		a.previewVP.Height = maxInt(bodyH-3, 4)
+		a.previewVP.Width = maxInt(a.width-2, 20)
+		a.previewVP.Height = maxInt(bodyH-2, 4)
 		return
 	}
-	rightW := maxInt(a.width-a.leftWidth()-4, 20)
+	rightW := maxInt(a.width-a.leftWidth()-2, 20)
 	a.previewVP.Width = rightW
-	a.previewVP.Height = maxInt(bodyH-3, 4)
+	a.previewVP.Height = maxInt(bodyH-2, 4)
 }
 
 // View renders the entire TUI screen.
@@ -1612,11 +1612,11 @@ func (a *App) renderHeader() string {
 		modeTag = "FILE HISTORY"
 	}
 
-	left := fmt.Sprintf("%s  %s:%s  [%s]  %s",
+	left := fmt.Sprintf("%s %s%s  %s  %s",
 		headerTitleStyle.Render("zfs-tui"),
 		headerDatasetStyle.Render(a.tc.Dataset),
-		normalRowStyle.Render(rel),
-		dimStyle.Render(modeTag),
+		dimStyle.Render(":"+rel),
+		dimStyle.Render("["+modeTag+"]"),
 		headerCompareStyle.Render(compareStr),
 	)
 	if a.usedFallback && a.view == viewWorkspace {
@@ -1651,101 +1651,126 @@ func (a *App) renderBody() string {
 
 func (a *App) renderSnapshotsPane(width, height int) string {
 	innerW := maxInt(width-2, 10)
-	innerH := maxInt(height-2, 2)
+	innerH := maxInt(height-2, 1)
+	focused := a.focus == paneSnapshots
 
 	snaps := a.visibleSnapshots()
-	titleText := fmt.Sprintf("1 Snapshots (%d)", len(snaps))
+	titleText := "[1]-Snapshots"
 	if a.changedOnly {
-		titleText += " [changed]"
+		titleText += " (changed)"
+	} else {
+		titleText += " (all)"
 	}
 	if a.snapFilter != "" {
 		titleText += fmt.Sprintf(" /%s", a.snapFilter)
 	}
 
-	title := paneTitleInactiveStyle.Render(titleText)
-	boxStyle := inactivePaneStyle
-	if a.focus == paneSnapshots {
-		title = paneTitleActiveStyle.Render(titleText)
-		boxStyle = activePaneStyle
-	}
-
-	listH := maxInt(innerH-1, 1)
-	lines := []string{truncateText(title, innerW)}
+	var lines []string
 	if len(snaps) == 0 {
-		lines = append(lines, dimStyle.Render("  (no snapshots)"))
+		lines = append(lines, dimStyle.Render(" (no snapshots)"))
 	} else {
-		start, end := visibleWindow(a.snapCursor, len(snaps), listH)
+		start, end := visibleWindow(a.snapCursor, len(snaps), innerH)
 		dateFmt := a.cfg.UI.DateFormat
 		if dateFmt == "" {
-			dateFmt = "2006-01-02 15:04"
+			dateFmt = "01-02 15:04"
 		}
 		for i := start; i < end; i++ {
 			s := snaps[i]
+			selected := i == a.snapCursor
 			pin := " "
 			if s.Snapshot.Name == a.pinnedBaseSnap {
-				pin = pinBadgeStyle.Render("*")
+				pin = "*"
 			}
 			ts := ""
 			if !s.Snapshot.CreatedAt.IsZero() {
 				ts = s.Snapshot.CreatedAt.Local().Format(dateFmt)
 			}
-			raw := fmt.Sprintf("%s %-7s %s", pin, s.Label, ts)
-			if ts == "" {
-				raw = fmt.Sprintf("%s %-7s %s", pin, s.Label, s.Snapshot.Name)
+
+			if selected {
+				raw := fmt.Sprintf("%s %-7s %s", pin, s.Label, ts)
+				if innerW >= 34 && s.Snapshot.Name != "" {
+					raw += "  " + s.Snapshot.Name
+				} else if ts == "" {
+					raw = fmt.Sprintf("%s %-7s %s", pin, s.Label, s.Snapshot.Name)
+				}
+				row := truncateText(raw, innerW)
+				if focused {
+					lines = append(lines, selectedRowStyle.Width(innerW).Render(row))
+				} else {
+					lines = append(lines, selectedRowInactiveStyle.Width(innerW).Render(row))
+				}
+				continue
 			}
-			row := truncateText(raw, innerW)
-			if i == a.snapCursor {
-				lines = append(lines, selectedRowStyle.Width(innerW).Render(row))
+
+			pinStr := " "
+			if pin == "*" {
+				pinStr = pinBadgeStyle.Render("*")
+			}
+			refStr := snapRefStyle.Render(fmt.Sprintf("%-7s", s.Label))
+			var rest string
+			if ts != "" {
+				rest = snapTimeStyle.Render(ts)
+				used := 1 + 1 + 7 + 1 + len(ts)
+				if innerW-used >= 8 && s.Snapshot.Name != "" {
+					nameStr := truncateText(s.Snapshot.Name, innerW-used-2)
+					rest += "  " + dimStyle.Render(nameStr)
+				}
 			} else {
-				lines = append(lines, normalRowStyle.Render(row))
+				rest = normalRowStyle.Render(truncateText(s.Snapshot.Name, maxInt(innerW-10, 4)))
 			}
+			lines = append(lines, fmt.Sprintf("%s %s %s", pinStr, refStr, rest))
 		}
 	}
 
-	content := strings.Join(lines, "\n")
-	return boxStyle.Width(innerW).Height(innerH).Render(content)
+	return renderLazygitBox(titleText, formatCounter(a.snapCursor, len(snaps)), lines, width, height, focused)
+}
+
+func (a *App) shortDisplayPath(relPath string) string {
+	base := normalizeRelPath(a.tc.RelPath)
+	if base != "" {
+		prefix := base + "/"
+		if strings.HasPrefix(relPath, prefix) {
+			return strings.TrimPrefix(relPath, prefix)
+		}
+	}
+	return strings.TrimPrefix(relPath, "/")
 }
 
 func (a *App) renderFilesPane(width, height int) string {
 	innerW := maxInt(width-2, 10)
-	innerH := maxInt(height-2, 2)
+	innerH := maxInt(height-2, 1)
+	focused := a.focus == paneFiles
 
 	var titleText string
+	var total int
 	if a.fileTreeMode {
 		entries := a.visibleTreeEntries()
+		total = len(entries)
 		treeDisp := a.treeRelPath
 		if treeDisp == "" {
 			treeDisp = "/"
 		}
-		titleText = fmt.Sprintf("2 Files [Tree: %s] (%d)", treeDisp, len(entries))
+		titleText = fmt.Sprintf("[2]-Files [Tree: %s]", treeDisp)
 	} else {
 		entries := a.visibleDiffEntries()
-		titleText = fmt.Sprintf("2 Files [Changed] (%d)", len(entries))
+		total = len(entries)
+		titleText = "[2]-Files [Changed]"
 	}
 	if a.fileFilter != "" {
 		titleText += fmt.Sprintf(" /%s", a.fileFilter)
 	}
 
-	title := paneTitleInactiveStyle.Render(titleText)
-	boxStyle := inactivePaneStyle
-	if a.focus == paneFiles {
-		title = paneTitleActiveStyle.Render(titleText)
-		boxStyle = activePaneStyle
-	}
-
-	listH := maxInt(innerH-1, 1)
-	lines := []string{truncateText(title, innerW)}
-
+	var lines []string
 	if a.fileTreeMode {
 		entries := a.visibleTreeEntries()
 		if len(entries) == 0 {
 			if a.treeErr != nil {
 				lines = append(lines, statusErrorStyle.Render(truncateText(a.treeErr.Error(), innerW)))
 			} else {
-				lines = append(lines, dimStyle.Render("  (empty directory)"))
+				lines = append(lines, dimStyle.Render(" (empty directory)"))
 			}
 		} else {
-			start, end := visibleWindow(a.fileCursor, len(entries), listH)
+			start, end := visibleWindow(a.fileCursor, len(entries), innerH)
 			for i := start; i < end; i++ {
 				e := entries[i]
 				label := e.Name
@@ -1753,133 +1778,167 @@ func (a *App) renderFilesPane(width, height int) string {
 					label += "/"
 				}
 				trunc := truncateText(label, maxInt(innerW-3, 4))
+				if i == a.fileCursor {
+					prefix := "  "
+					if e.IsParent {
+						prefix = "↑ "
+					} else if e.IsDir {
+						prefix = "▸ "
+					}
+					row := truncateText(prefix+label, innerW)
+					if focused {
+						lines = append(lines, selectedRowStyle.Width(innerW).Render(row))
+					} else {
+						lines = append(lines, selectedRowInactiveStyle.Width(innerW).Render(row))
+					}
+					continue
+				}
 				var rowText string
 				if e.IsParent {
 					rowText = fmt.Sprintf("%s %s", dimStyle.Render("↑"), dimStyle.Render(trunc))
 				} else if e.IsDir {
-					rowText = fmt.Sprintf("%s %s", treeDirStyle.Render("d"), treeDirStyle.Render(trunc))
+					rowText = fmt.Sprintf("%s %s", treeDirStyle.Render("▸"), treeDirStyle.Render(trunc))
 				} else {
-					rowText = fmt.Sprintf("  %s", trunc)
+					rowText = fmt.Sprintf("  %s", normalRowStyle.Render(trunc))
 				}
-				if i == a.fileCursor {
-					lines = append(lines, selectedRowStyle.Width(innerW).Render(rowText))
-				} else {
-					lines = append(lines, normalRowStyle.Render(rowText))
-				}
+				lines = append(lines, rowText)
 			}
 		}
 	} else {
 		entries := a.visibleDiffEntries()
 		if len(entries) == 0 {
-			lines = append(lines, dimStyle.Render("  (no changes)"))
+			lines = append(lines, dimStyle.Render(" (no changes)"))
 		} else {
-			start, end := visibleWindow(a.fileCursor, len(entries), listH)
+			start, end := visibleWindow(a.fileCursor, len(entries), innerH)
 			for i := start; i < end; i++ {
 				e := entries[i]
-				badge := diffKindBadge(e.Kind)
-				displayPath := e.RelPath
+				displayPath := a.shortDisplayPath(e.RelPath)
 				if e.Kind == backend.DiffRenamed && e.OldPath != "" {
-					displayPath = fmt.Sprintf("%s -> %s", e.OldPath, e.RelPath)
+					displayPath = fmt.Sprintf("%s → %s", a.shortDisplayPath(e.OldPath), displayPath)
 				}
-				rowText := fmt.Sprintf("%s %s", badge, truncateText(displayPath, maxInt(innerW-3, 4)))
+				trunc := truncateText(displayPath, maxInt(innerW-3, 4))
 				if i == a.fileCursor {
-					lines = append(lines, selectedRowStyle.Width(innerW).Render(rowText))
-				} else {
-					lines = append(lines, normalRowStyle.Render(rowText))
+					row := fmt.Sprintf(" %s %s", string(e.Kind), trunc)
+					if focused {
+						lines = append(lines, selectedRowStyle.Width(innerW).Render(row))
+					} else {
+						lines = append(lines, selectedRowInactiveStyle.Width(innerW).Render(row))
+					}
+					continue
 				}
+				rowText := fmt.Sprintf(" %s %s", diffKindBadge(e.Kind), normalRowStyle.Render(trunc))
+				lines = append(lines, rowText)
 			}
 		}
 	}
 
-	content := strings.Join(lines, "\n")
-	return boxStyle.Width(innerW).Height(innerH).Render(content)
+	return renderLazygitBox(titleText, formatCounter(a.fileCursor, total), lines, width, height, focused)
 }
 
 func (a *App) renderHistoryPane(width, height int) string {
 	innerW := maxInt(width-2, 10)
-	innerH := maxInt(height-2, 2)
+	innerH := maxInt(height-2, 1)
+	focused := a.focus != panePreview
 
 	vers := a.visibleHistoryVersions()
-	titleText := fmt.Sprintf("File History (%d)", len(vers))
+	titleText := "File History"
 	if a.histFilter != "" {
 		titleText += fmt.Sprintf(" /%s", a.histFilter)
 	}
 
-	title := paneTitleInactiveStyle.Render(titleText)
-	boxStyle := inactivePaneStyle
-	if a.focus != panePreview {
-		title = paneTitleActiveStyle.Render(titleText)
-		boxStyle = activePaneStyle
-	}
-
-	listH := maxInt(innerH-1, 1)
-	lines := []string{truncateText(title, innerW)}
+	var lines []string
 	if a.historyLoading {
-		lines = append(lines, dimStyle.Render("  Loading history..."))
+		lines = append(lines, dimStyle.Render(" Loading history..."))
 	} else if len(vers) == 0 {
-		lines = append(lines, dimStyle.Render("  (no versions found)"))
+		lines = append(lines, dimStyle.Render(" (no versions found)"))
 	} else {
-		start, end := visibleWindow(a.historyCursor, len(vers), listH)
+		start, end := visibleWindow(a.historyCursor, len(vers), innerH)
 		dateFmt := a.cfg.UI.DateFormat
 		if dateFmt == "" {
-			dateFmt = "2006-01-02 15:04"
+			dateFmt = "01-02 15:04"
 		}
 		for i := start; i < end; i++ {
 			v := vers[i]
-			badge := changeStatusBadge(v.Status)
 			ts := ""
 			if !v.SnapRef.Snapshot.CreatedAt.IsZero() {
 				ts = v.SnapRef.Snapshot.CreatedAt.Local().Format(dateFmt)
 			}
+			foldedPlain := ""
+			if v.Collapsed > 0 {
+				foldedPlain = fmt.Sprintf(" (%d folded)", v.Collapsed)
+			}
+			if i == a.historyCursor {
+				statusChar := "·"
+				switch v.Status {
+				case core.StatusCreated:
+					statusChar = "A"
+				case core.StatusModified:
+					statusChar = "M"
+				case core.StatusDeleted:
+					statusChar = "D"
+				}
+				raw := fmt.Sprintf(" %s %-6s %s%s", statusChar, v.SnapRef.Label, ts, foldedPlain)
+				row := truncateText(raw, innerW)
+				if focused {
+					lines = append(lines, selectedRowStyle.Width(innerW).Render(row))
+				} else {
+					lines = append(lines, selectedRowInactiveStyle.Width(innerW).Render(row))
+				}
+				continue
+			}
+			badge := changeStatusBadge(v.Status)
 			delta := formatSizeDelta(v.SizeDelta)
 			folded := ""
 			if v.Collapsed > 0 {
-				folded = dimStyle.Render(fmt.Sprintf(" (%d folded)", v.Collapsed))
+				folded = dimStyle.Render(foldedPlain)
 			}
-			row := fmt.Sprintf("%s %-6s %s %s%s", badge, v.SnapRef.Label, ts, delta, folded)
-			if i == a.historyCursor {
-				lines = append(lines, selectedRowStyle.Width(innerW).MaxWidth(innerW).Render(row))
-			} else {
-				lines = append(lines, normalRowStyle.MaxWidth(innerW).Render(row))
-			}
+			row := fmt.Sprintf(" %s %s %s %s%s", badge, snapRefStyle.Render(fmt.Sprintf("%-6s", v.SnapRef.Label)), snapTimeStyle.Render(ts), delta, folded)
+			lines = append(lines, normalRowStyle.MaxWidth(innerW).Render(row))
 		}
 	}
 
-	content := strings.Join(lines, "\n")
-	return boxStyle.Width(innerW).Height(innerH).Render(content)
+	return renderLazygitBox(titleText, formatCounter(a.historyCursor, len(vers)), lines, width, height, focused)
 }
 
 func (a *App) renderPreviewPane(width, height int) string {
 	innerW := maxInt(width-2, 10)
-	innerH := maxInt(height-2, 2)
+	innerH := maxInt(height-2, 1)
+	focused := a.focus == panePreview
 
-	modeLabel := "DIFF"
+	modeLabel := "Diff"
 	if a.previewMode == core.DiffModeRaw {
-		modeLabel = "RAW"
+		modeLabel = "Raw"
 	}
-	titleText := fmt.Sprintf("3 Preview [%s]", modeLabel)
+	titleText := fmt.Sprintf("[3]-%s", modeLabel)
 	if a.previewResult.Renderer != "" {
 		titleText += fmt.Sprintf(" (%s)", a.previewResult.Renderer)
+	}
+	if targetRel, _, ok := a.selectedFileTarget(); ok && a.view == viewWorkspace {
+		titleText += " — " + a.shortDisplayPath(targetRel)
+	}
+	if a.previewResult.LinesAdded > 0 || a.previewResult.LinesDel > 0 {
+		titleText += fmt.Sprintf(" [+%d -%d]", a.previewResult.LinesAdded, a.previewResult.LinesDel)
 	}
 	if a.fullscreenPreview {
 		titleText += " [ZOOM]"
 	}
 	if a.previewLoading {
-		titleText += " ..."
-	}
-
-	title := paneTitleInactiveStyle.Render(titleText)
-	boxStyle := inactivePaneStyle
-	if a.focus == panePreview {
-		title = paneTitleActiveStyle.Render(titleText)
-		boxStyle = activePaneStyle
+		titleText += " …"
 	}
 
 	a.previewVP.Width = innerW
-	a.previewVP.Height = maxInt(innerH-1, 1)
+	a.previewVP.Height = innerH
 
-	content := truncateText(title, innerW) + "\n" + a.previewVP.View()
-	return boxStyle.Width(innerW).Height(innerH).Render(content)
+	vpLines := strings.Split(a.previewVP.View(), "\n")
+	pct := int(a.previewVP.ScrollPercent() * 100)
+	footer := fmt.Sprintf("%d%%", pct)
+	if a.previewVP.AtTop() {
+		footer = "Top"
+	} else if a.previewVP.AtBottom() {
+		footer = "Bot"
+	}
+
+	return renderLazygitBox(titleText, footer, vpLines, width, height, focused)
 }
 
 func (a *App) renderStatusLine() string {
@@ -1902,14 +1961,14 @@ func (a *App) renderHelpBar() string {
 	items := a.cfg.Keymap.HelpItems(a.activeScopes()...)
 	var parts []string
 	usedW := 1
-	sep := helpSepStyle.Render("  │  ")
-	sepW := lipgloss.Width(sep)
+	sep := "  "
+	sepW := 2
 
 	for _, item := range items {
 		if len(item.Keys) == 0 {
 			continue
 		}
-		seg := helpKeyStyle.Render(item.Keys[0]) + " " + helpDescStyle.Render(item.ShortDesc)
+		seg := helpKeyStyle.Render(item.Keys[0]+":") + " " + helpDescStyle.Render(item.ShortDesc)
 		segW := lipgloss.Width(seg)
 		addW := segW
 		if len(parts) > 0 {

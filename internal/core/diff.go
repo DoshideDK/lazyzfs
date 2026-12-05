@@ -292,10 +292,7 @@ func filterDiffEntries(entries []backend.DiffEntry, normRel string, isDir bool) 
 			}
 			out = append(out, e)
 		}
-		sort.Slice(out, func(i, j int) bool {
-			return out[i].RelPath < out[j].RelPath
-		})
-		return out
+		return coalesceDiffEntries(out)
 	}
 	prefix := normRel + "/"
 	for _, e := range entries {
@@ -308,6 +305,54 @@ func filterDiffEntries(entries []backend.DiffEntry, normRel string, isDir bool) 
 			out = append(out, e)
 		}
 	}
+	return coalesceDiffEntries(out)
+}
+
+// coalesceDiffEntries merges duplicate entries for the same path (e.g. atomic editor saves
+// where `zfs diff` emits both `-` and `+` -> single `M`) and drops noisy parent directory
+// `M` entries when deeper child changes under that directory are present.
+func coalesceDiffEntries(entries []backend.DiffEntry) []backend.DiffEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+
+	byPath := make(map[string]backend.DiffEntry, len(entries))
+	for _, e := range entries {
+		if prev, exists := byPath[e.RelPath]; exists {
+			// Same path appearing as both Added and Removed (atomic save / recreate) => Modified.
+			if prev.Kind != e.Kind {
+				prev.Kind = backend.DiffModified
+				prev.OldPath = ""
+				byPath[e.RelPath] = prev
+			}
+			continue
+		}
+		byPath[e.RelPath] = e
+	}
+
+	// Collect parent prefixes of all paths so we can drop redundant `M <dir>` mtime noise
+	// whenever a child under `<dir>/` is already listed.
+	hasChild := make(map[string]bool, len(byPath))
+	for p := range byPath {
+		cur := p
+		for {
+			idx := strings.LastIndexByte(cur, '/')
+			if idx <= 0 {
+				break
+			}
+			cur = cur[:idx]
+			hasChild[cur] = true
+		}
+	}
+
+	out := make([]backend.DiffEntry, 0, len(byPath))
+	for p, e := range byPath {
+		if e.Kind == backend.DiffModified && hasChild[p] {
+			continue
+		}
+		out = append(out, e)
+	}
+
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].RelPath < out[j].RelPath
 	})

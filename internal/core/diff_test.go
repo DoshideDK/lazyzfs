@@ -275,3 +275,25 @@ func TestFilterDiffEntriesExcludesModifiedCWDNoise(t *testing.T) {
 		}
 	}
 }
+
+
+func TestCoalesceDiffEntriesMergesADAndDropsParentDirNoise(t *testing.T) {
+	raw := []backend.DiffEntry{
+		{Kind: backend.DiffModified, RelPath: "/test"},
+		{Kind: backend.DiffModified, RelPath: "/test/sub"},
+		{Kind: backend.DiffRemoved, RelPath: "/test/sub/edited.txt"},
+		{Kind: backend.DiffAdded, RelPath: "/test/sub/edited.txt"},
+		{Kind: backend.DiffAdded, RelPath: "/test/brand_new.txt"},
+	}
+
+	got := filterDiffEntries(raw, "/test", true)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 clean entries (brand_new.txt A + sub/edited.txt M), got %+v", got)
+	}
+	if got[0].Kind != backend.DiffAdded || got[0].RelPath != "/test/brand_new.txt" {
+		t.Fatalf("unexpected entry[0]: %+v", got[0])
+	}
+	if got[1].Kind != backend.DiffModified || got[1].RelPath != "/test/sub/edited.txt" {
+		t.Fatalf("expected A+D coalesced to M for edited.txt, got %+v", got[1])
+	}
+}
