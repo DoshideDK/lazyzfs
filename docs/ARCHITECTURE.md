@@ -165,3 +165,19 @@ type Backend interface {
 > 1. `findmnt` / `zfs list` 在嵌套子数据集（nested datasets）下的路径归属。
 > 2. `zfs diff` 在包含空格/中文/重命名文件时的八进制转义解码。
 > 3. `zfs allow` 委派权限与无权限降级路径的实际表现。
+
+
+---
+
+## 7. Time Machine 模式（`tmux` 分屏 + Yazi DDS 双向联动）
+
+通过 `ztui time-machine [path]`（zsh 别名 `ztm`）启动左右分屏工作区：
+- **左栏（~28%）**：`ztui --timeline-pane --yazi-id <CLIENT_ID>`（`LIVE` + `HEAD~N` 时间轴，支持 `c` 打快照、`r` 恢复当前目录、`q` 联动退出）。
+- **右栏（~72%）**：原生 `yazi --client-id <CLIENT_ID> <dir>`（100% 保留图片/PDF 预览、插件、鼠标与真彩色）。
+
+**双向实时同步（[internal/timemachine/dds.go](file:///home/dk/zfs-tui/internal/timemachine/dds.go)）**：
+1. **左 → 右**：时间轴移动光标（80ms 防抖）→ 调用 `ya emit-to <ID> cd <target>`（目录不存在时自动回退至快照内最近存在的父目录），并通过 `EchoFilter` 抑制回声。
+2. **右 → 左**：后台订阅 `ya sub cd`（过滤 `SenderID == <ID>`）→ 动态解析新路径：
+   - 切换子目录或跨 ZFS dataset → 自动切换左侧 dataset 并重过滤快照时间轴；
+   - 跑出 ZFS 区域（如 `/tmp`）→ 左侧展示 `Not on a ZFS dataset` 提示，逛回 ZFS 目录后自动恢复。
+3. **对称提权**：`tmux` 本身以当前用户执行以连接用户现有会话；启用 `auto_elevate` 且具备免密 sudo 时，左右两个 pane 对称通过 `sudo -n -E env HOME=... PATH=...` 启动，确保共享同一 Yazi DDS socket 且完整保留用户配置。

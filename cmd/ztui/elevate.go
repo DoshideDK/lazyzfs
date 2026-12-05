@@ -19,9 +19,10 @@ func shouldAttemptElevate(autoElevate, noElevateFlag, isMock bool, subcmd string
 	if getenv(envNoElevate) == "1" || getenv(envElevated) == "1" {
 		return false
 	}
-	// Skip elevation for lightweight read-only shell helpers that don't need root.
+	// Skip elevation for lightweight read-only shell helpers and tmux launcher
+	// (time-machine keeps tmux under the user's UID and elevates both panes symmetrically).
 	switch subcmd {
-	case "init", "complete-snaps", "path":
+	case "init", "complete-snaps", "path", "time-machine", "tm":
 		return false
 	}
 	return true

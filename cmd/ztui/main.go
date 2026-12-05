@@ -11,10 +11,11 @@ import (
 	"github.com/dk/zfs-tui/internal/cli"
 	"github.com/dk/zfs-tui/internal/config"
 	"github.com/dk/zfs-tui/internal/core"
+	"github.com/dk/zfs-tui/internal/timemachine"
 	"github.com/dk/zfs-tui/internal/tui"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 func main() {
 	var (
@@ -26,6 +27,8 @@ func main() {
 		mockDemoDir        string
 		noTUI              bool
 		noElevate          bool
+		timelinePane       bool
+		yaziID             uint64
 		showVersion        bool
 	)
 
@@ -37,10 +40,13 @@ func main() {
 	flag.StringVar(&mockDemoDir, "mock-demo", "", "Seed a mock ZFS sandbox at the given directory and launch TUI")
 	flag.BoolVar(&noTUI, "no-tui", false, "With --mock-demo, print summary instead of launching TUI")
 	flag.BoolVar(&noElevate, "no-elevate", false, "Disable automatic passwordless sudo self-elevation")
+	flag.BoolVar(&timelinePane, "timeline-pane", false, "Internal: run compact Time Machine timeline pane paired with Yazi")
+	flag.Uint64Var(&yaziID, "yazi-id", 0, "Internal: numeric Yazi client ID for DDS synchronization")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  ztui [flags] [path]                               Launch interactive TUI (default: current directory)\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] time-machine [path]                  Launch side-by-side Timeline + live Yazi (alias: tm)\n")
 		fmt.Fprintf(os.Stderr, "  ztui [flags] log [path]                           List snapshots (HEAD~N) for path\n")
 		fmt.Fprintf(os.Stderr, "  ztui [flags] history [--all] <file>               Show deduplicated version history for a file\n")
 		fmt.Fprintf(os.Stderr, "  ztui [flags] diff [-s ref] [path ...]             Show colored diff against a snapshot\n")
@@ -81,7 +87,7 @@ func main() {
 		subcmd = args[0]
 	}
 	isMock := mockDemoDir != "" || mockDir != ""
-	maybeElevate(cfg.Privilege.AutoElevate, noElevate, isMock, subcmd)
+	maybeElevate(cfg.Privilege.AutoElevate, noElevate || timelinePane, isMock, subcmd)
 
 	var b backend.Backend
 	var defaultTarget string
@@ -118,6 +124,29 @@ func main() {
 	}
 
 	svc := core.NewService(b)
+
+	// Time Machine mode: tmux split with Timeline pane (left) + live native Yazi (right).
+	if len(args) > 0 && (args[0] == "time-machine" || args[0] == "tm") {
+		target := pickTarget(args[1:], defaultTarget)
+		if err := timemachine.Launch(timemachine.LaunchOptions{
+			TargetDir:   target,
+			ConfigPath:  configPath,
+			MockDir:     mockDir,
+			AutoElevate: cfg.Privilege.AutoElevate && !noElevate && !isMock,
+		}); err != nil {
+			fatal(err)
+		}
+		return
+	}
+
+	// Internal Timeline pane launched by `ztui time-machine`.
+	if timelinePane {
+		target := pickTarget(args, defaultTarget)
+		if err := tui.RunTimeline(svc, cfg, target, yaziID); err != nil {
+			fatal(err)
+		}
+		return
+	}
 
 	if len(args) > 0 && cli.IsSubcommand(args[0]) {
 		code := cli.Run(svc, cfg, args, defaultTarget, os.Stdout, os.Stderr)
