@@ -42,6 +42,10 @@ func NewRealBackendWithPrivilege(zfsSudo string) *RealBackend {
 }
 
 func (r *RealBackend) runZfsPrivileged(args ...string) (string, string, error) {
+	if os.Geteuid() == 0 {
+		return r.exec("zfs", args...)
+	}
+
 	policy := r.ZFSSudo
 	if policy == "" {
 		policy = "never"

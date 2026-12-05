@@ -25,6 +25,7 @@ func main() {
 		mockDir            string
 		mockDemoDir        string
 		noTUI              bool
+		noElevate          bool
 		showVersion        bool
 	)
 
@@ -35,6 +36,7 @@ func main() {
 	flag.StringVar(&mockDir, "mock", "", "Run against an existing mock ZFS directory (for non-ZFS machines)")
 	flag.StringVar(&mockDemoDir, "mock-demo", "", "Seed a mock ZFS sandbox at the given directory and launch TUI")
 	flag.BoolVar(&noTUI, "no-tui", false, "With --mock-demo, print summary instead of launching TUI")
+	flag.BoolVar(&noElevate, "no-elevate", false, "Disable automatic passwordless sudo self-elevation")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
@@ -73,6 +75,14 @@ func main() {
 		return
 	}
 
+	args := flag.Args()
+	subcmd := ""
+	if len(args) > 0 && cli.IsSubcommand(args[0]) {
+		subcmd = args[0]
+	}
+	isMock := mockDemoDir != "" || mockDir != ""
+	maybeElevate(cfg.Privilege.AutoElevate, noElevate, isMock, subcmd)
+
 	var b backend.Backend
 	var defaultTarget string
 
@@ -108,7 +118,6 @@ func main() {
 	}
 
 	svc := core.NewService(b)
-	args := flag.Args()
 
 	if len(args) > 0 && cli.IsSubcommand(args[0]) {
 		code := cli.Run(svc, cfg, args, defaultTarget, os.Stdout, os.Stderr)

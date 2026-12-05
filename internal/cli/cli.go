@@ -286,7 +286,7 @@ func runRestore(svc core.Engine, cfg *config.Config, args []string, defaultTarge
 	dryRun := false
 	printOnly := false
 	noSnap := false
-	useSudo := cfg.Privilege.RestoreSudo
+	useSudo := cfg.Privilege.RestoreSudo && os.Geteuid() != 0
 
 	var beforeSep []string
 	var afterSep []string

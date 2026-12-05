@@ -31,11 +31,11 @@ type UIConfig struct {
 	DateFormat  string `toml:"date_format"`
 }
 
-// PrivilegeConfig controls selective privilege escalation for zfs and rsync subcommands.
-// ztui itself and interactive tools (yazi, nvim, $SHELL) always remain under the current user.
+// PrivilegeConfig controls privilege escalation for ztui, zfs, and rsync.
 type PrivilegeConfig struct {
+	AutoElevate bool   `toml:"auto_elevate"` // Automatically re-exec ztui via passwordless `sudo -n -E` (like `s ztui`)
 	ZFSSudo     string `toml:"zfs_sudo"`     // auto | always | never
-	RestoreSudo bool   `toml:"restore_sudo"` // default UseSudo for restore modal & CLI zr
+	RestoreSudo bool   `toml:"restore_sudo"` // default UseSudo for restore modal & CLI zr when non-root
 }
 
 // Config is the root configuration structure loaded from config.toml.
@@ -69,6 +69,7 @@ func DefaultConfig() *Config {
 			DateFormat:  "2006-01-02 15:04",
 		},
 		Privilege: PrivilegeConfig{
+			AutoElevate: true,
 			ZFSSudo:     "auto",
 			RestoreSudo: false,
 		},
@@ -179,10 +180,11 @@ func DefaultConfigTOML() string {
 	buf.WriteString("date_format = \"2006-01-02 15:04\"\n\n")
 
 	buf.WriteString("[privilege]\n")
-	buf.WriteString("# Selective privilege escalation (keeps ztui/yazi/nvim in your normal user env):\n")
-	buf.WriteString("# zfs_sudo: \"auto\" (try non-interactive sudo -n on permission denied) | \"always\" | \"never\"\n")
+	buf.WriteString("# Automatically re-exec ztui via passwordless `sudo -n -E` preserving HOME & PATH (equivalent to `s ztui`)\n")
+	buf.WriteString("auto_elevate = true\n")
+	buf.WriteString("# Fallback when running non-root: \"auto\" (try sudo -n on permission denied) | \"always\" | \"never\"\n")
 	buf.WriteString("zfs_sudo = \"auto\"\n")
-	buf.WriteString("# restore_sudo: default to sudo rsync for restore modal & CLI zr\n")
+	buf.WriteString("# Default to `sudo rsync` for restore modal & CLI zr when non-root\n")
 	buf.WriteString("restore_sudo = false\n\n")
 
 	buf.WriteString("# Keybindings (override only what you want; set [] to disable)\n")

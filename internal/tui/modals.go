@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -208,7 +209,7 @@ func (a *App) openRestoreModal(opts core.RestoreOptions, targetLabel, snapLabel 
 	opts.Mode = mode
 	opts.AutoSnapshotBefore = a.cfg.Restore.AutoSnapshotBefore
 	opts.SnapshotPrefix = a.cfg.Restore.SnapshotPrefix
-	opts.UseSudo = a.cfg.Privilege.RestoreSudo
+	opts.UseSudo = a.cfg.Privilege.RestoreSudo && os.Geteuid() != 0
 
 	a.activeModal = modalRestore
 	a.restoreModal = restoreModalState{
