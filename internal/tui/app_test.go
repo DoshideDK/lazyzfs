@@ -15,6 +15,7 @@ import (
 	"github.com/DoshideDK/lazyzfs/internal/backend"
 	"github.com/DoshideDK/lazyzfs/internal/config"
 	"github.com/DoshideDK/lazyzfs/internal/core"
+	"github.com/DoshideDK/lazyzfs/internal/tm"
 )
 
 type stubEngine struct {
@@ -946,5 +947,118 @@ func TestTMSidebarBidirectionalSyncAndFocus(t *testing.T) {
 	runCmd(app, sendKey(app, "tab"))
 	if focusedRight != 1 {
 		t.Fatalf("expected Tab to focus right Yazi pane once, got %d", focusedRight)
+	}
+}
+
+func TestTMSidebarPreservesHoveredFileAcrossSnapshots(t *testing.T) {
+	tmp := t.TempDir()
+	liveProj := filepath.Join(tmp, "proj")
+	snap1Proj := filepath.Join(tmp, ".zfs", "snapshot", "20261205_120000", "proj")
+	snap2Proj := filepath.Join(tmp, ".zfs", "snapshot", "20261205_100000", "proj")
+	for _, d := range []string{liveProj, snap1Proj, snap2Proj} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// target.go exists in LIVE and HEAD, but NOT in HEAD~2 (where only a.txt and b.txt exist).
+	for _, f := range []string{
+		filepath.Join(liveProj, "a.txt"),
+		filepath.Join(liveProj, "target.go"),
+		filepath.Join(snap1Proj, "a.txt"),
+		filepath.Join(snap1Proj, "target.go"),
+		filepath.Join(snap2Proj, "a.txt"),
+		filepath.Join(snap2Proj, "b.txt"),
+	} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	eng := newStubEngine()
+	eng.snaps[0].SnapPath = snap1Proj
+	eng.snaps[2].SnapPath = snap2Proj
+
+	tc := core.TargetContext{
+		Dataset:    "tank/home",
+		Mountpoint: tmp,
+		RelPath:    "/proj",
+		LivePath:   liveProj,
+		IsDir:      true,
+	}
+
+	app := NewApp(eng, config.DefaultConfig(), tc)
+	app.debounceDelay = 0
+	app.SetTMSidebar("7777", "lazyzfs-tm-test")
+
+	var actions []string
+	app.tmEmitFn = func(ctx context.Context, clientID, targetDir string) error {
+		actions = append(actions, "cd:"+targetDir)
+		return nil
+	}
+	app.tmRevealFn = func(ctx context.Context, clientID, targetPath string) error {
+		actions = append(actions, "reveal:"+targetPath)
+		return nil
+	}
+
+	runCmd(app, app.loadSnapshotsCmd())
+
+	// 1. User hovers target.go in LIVE.
+	_, _ = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventHover, URL: filepath.Join(liveProj, "target.go")}})
+	if app.tmHoveredName != "target.go" {
+		t.Fatalf("expected tmHoveredName=target.go, got %q", app.tmHoveredName)
+	}
+
+	// 2. Step down to HEAD -> target.go exists, must emit reveal!
+	runCmd(app, sendKey(app, "j"))
+	wantReveal1 := "reveal:" + filepath.Join(snap1Proj, "target.go")
+	if len(actions) != 1 || actions[0] != wantReveal1 {
+		t.Fatalf("expected %q, got %v", wantReveal1, actions)
+	}
+
+	// 3. Step down to HEAD~2 -> target.go missing, must fallback to cd and preserve tmHoveredName.
+	runCmd(app, sendKey(app, "j"))
+	wantCD2 := "cd:" + snap2Proj
+	if len(actions) != 2 || actions[1] != wantCD2 {
+		t.Fatalf("expected %q, got %v", wantCD2, actions)
+	}
+
+	// Simulate Yazi auto-hovering first entry (a.txt) twice after fallback cd -> must NOT overwrite target.go.
+	_, _ = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventHover, URL: filepath.Join(snap2Proj, "a.txt")}})
+	_, _ = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventHover, URL: filepath.Join(snap2Proj, "a.txt")}})
+	if app.tmHoveredName != "target.go" {
+		t.Fatalf("auto-hover in fallback dir must preserve target.go, got %q", app.tmHoveredName)
+	}
+
+	// 4. Step back up to HEAD -> must reveal target.go again!
+	runCmd(app, sendKey(app, "k"))
+	if len(actions) != 3 || actions[2] != wantReveal1 {
+		t.Fatalf("expected reveal restored on HEAD (%q), got %v", wantReveal1, actions)
+	}
+
+	// 5. Step to HEAD~2 again, simulate auto-hover a.txt, then user manually moves to b.txt -> updates tmHoveredName.
+	runCmd(app, sendKey(app, "j"))
+	_, _ = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventHover, URL: filepath.Join(snap2Proj, "a.txt")}})
+	_, _ = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventHover, URL: filepath.Join(snap2Proj, "b.txt")}})
+	if app.tmHoveredName != "b.txt" {
+		t.Fatalf("expected manual cursor move in fallback dir to update tmHoveredName=b.txt, got %q", app.tmHoveredName)
+	}
+}
+
+func TestTMSidebarInitialFileTarget(t *testing.T) {
+	eng := newStubEngine()
+	tc := core.TargetContext{
+		Dataset:    "tank/home",
+		Mountpoint: "/home",
+		RelPath:    "/dk/proj/main.go",
+		LivePath:   "/home/dk/proj/main.go",
+		IsDir:      false,
+	}
+	app := NewApp(eng, config.DefaultConfig(), tc)
+	app.SetTMSidebar("8888", "sock")
+	if !app.tc.IsDir || app.tc.RelPath != "/dk/proj" || app.tc.LivePath != "/home/dk/proj" {
+		t.Fatalf("expected file target normalized to parent dir, got %+v", app.tc)
+	}
+	if app.tmHoveredName != "main.go" {
+		t.Fatalf("expected initial tmHoveredName=main.go, got %q", app.tmHoveredName)
 	}
 }

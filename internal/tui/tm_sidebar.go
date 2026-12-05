@@ -20,15 +20,47 @@ func (a *App) clampTMCursor() {
 	a.tmCursor = clampInt(a.tmCursor, 0, maxInt(total-1, 0))
 }
 
-func (a *App) tmSelectedDir() string {
+func (a *App) tmDesiredAndFloorDir() (desired, floor string) {
 	if a.tmCursor == 0 {
-		return nearestExistingDir(a.tc.LivePath, a.tc.Mountpoint)
+		return filepath.Clean(a.tc.LivePath), filepath.Clean(a.tc.Mountpoint)
 	}
 	if snap, ok := a.selectedSnapshot(); ok {
 		snapRoot := filepath.Join(a.tc.Mountpoint, ".zfs", "snapshot", snap.Snapshot.Name)
-		return nearestExistingDir(snap.SnapPath, snapRoot)
+		return filepath.Clean(snap.SnapPath), filepath.Clean(snapRoot)
 	}
-	return nearestExistingDir(a.tc.LivePath, a.tc.Mountpoint)
+	return filepath.Clean(a.tc.LivePath), filepath.Clean(a.tc.Mountpoint)
+}
+
+func (a *App) tmSelectedDir() string {
+	desired, floor := a.tmDesiredAndFloorDir()
+	return nearestExistingDir(desired, floor)
+}
+
+// tmSelectedTarget resolves the directory and optional file/subdir path to reveal in Yazi.
+// When the desired directory exists and contains the previously hovered entry (tmHoveredName),
+// revealPath is returned so Yazi lands precisely on that file. Otherwise it falls back to cd
+// on the nearest existing directory and sets isFallback=true so auto-hover doesn't clobber
+// tmHoveredName.
+func (a *App) tmSelectedTarget() (targetDir, revealPath string, isFallback bool) {
+	desired, floor := a.tmDesiredAndFloorDir()
+	targetDir = nearestExistingDir(desired, floor)
+	if targetDir == "" {
+		return "", "", false
+	}
+	cleanTarget := filepath.Clean(targetDir)
+	if cleanTarget != desired {
+		// Desired subdirectory does not exist in this snapshot; fell back to an ancestor.
+		return cleanTarget, "", true
+	}
+	if a.tmHoveredName == "" {
+		return cleanTarget, "", false
+	}
+	candidate := filepath.Join(cleanTarget, a.tmHoveredName)
+	if _, err := os.Lstat(candidate); err == nil {
+		return cleanTarget, candidate, false
+	}
+	// Target file/subdir doesn't exist in this snapshot; cd to directory and preserve tmHoveredName.
+	return cleanTarget, "", true
 }
 
 func (a *App) onTMSnapshotsLoaded() tea.Cmd {
@@ -102,10 +134,10 @@ func (a *App) scheduleTMEmit() tea.Cmd {
 }
 
 func (a *App) emitSelectedTMDirCmd() tea.Cmd {
-	if a.tmYaziID == "" || a.tmEmitFn == nil {
+	if a.tmYaziID == "" || (a.tmEmitFn == nil && a.tmRevealFn == nil) {
 		return nil
 	}
-	targetDir := a.tmSelectedDir()
+	targetDir, revealPath, isFallback := a.tmSelectedTarget()
 	if targetDir == "" {
 		return nil
 	}
@@ -117,9 +149,30 @@ func (a *App) emitSelectedTMDirCmd() tea.Cmd {
 
 	cleanTarget := filepath.Clean(targetDir)
 	a.tmLastEmittedPath = cleanTarget
+	if isFallback {
+		a.tmFallbackDir = cleanTarget
+		a.tmFallbackAutoHover = ""
+	} else {
+		a.tmFallbackDir = ""
+		a.tmFallbackAutoHover = ""
+	}
+
 	clientID := a.tmYaziID
 	emitFn := a.tmEmitFn
+	revealFn := a.tmRevealFn
 
+	if revealPath != "" && revealFn != nil {
+		cleanReveal := filepath.Clean(revealPath)
+		return func() tea.Msg {
+			defer cancel()
+			err := revealFn(ctx, clientID, cleanReveal)
+			return tmEmitDoneMsg{err: err}
+		}
+	}
+	if emitFn == nil {
+		cancel()
+		return nil
+	}
 	return func() tea.Msg {
 		defer cancel()
 		err := emitFn(ctx, clientID, cleanTarget)
@@ -148,50 +201,65 @@ func (a *App) startTMWatcherCmd() tea.Cmd {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.tmWatchCancel = cancel
-	ch := make(chan string, 16)
-	a.tmCDCh = ch
+	ch := make(chan tm.YaziEvent, 32)
+	a.tmEventCh = ch
 	clientID := a.tmYaziID
 
 	go func() {
 		defer close(ch)
-		tm.WatchYaziCD(ctx, clientID, func(dir string) {
+		tm.WatchYaziEvents(ctx, clientID, func(ev tm.YaziEvent) {
 			select {
-			case ch <- dir:
+			case ch <- ev:
 			case <-ctx.Done():
 			}
 		})
 	}()
-	return waitForTMCDCmd(ch)
+	return waitForTMEventCmd(ch)
 }
 
-func waitForTMCDCmd(ch <-chan string) tea.Cmd {
+func waitForTMEventCmd(ch <-chan tm.YaziEvent) tea.Cmd {
 	if ch == nil {
 		return nil
 	}
 	return func() tea.Msg {
-		dir, ok := <-ch
+		ev, ok := <-ch
 		if !ok {
 			return nil
 		}
-		return tmYaziCDMsg{dir: dir}
+		return tmYaziEventMsg{ev: ev}
 	}
 }
 
-func (a *App) handleTMYaziCD(dir string) tea.Cmd {
+func (a *App) handleTMYaziEvent(ev tm.YaziEvent) tea.Cmd {
 	var cmds []tea.Cmd
-	if a.tmCDCh != nil {
-		cmds = append(cmds, waitForTMCDCmd(a.tmCDCh))
+	if a.tmEventCh != nil {
+		cmds = append(cmds, waitForTMEventCmd(a.tmEventCh))
 	}
+	switch ev.Kind {
+	case tm.YaziEventCD:
+		if cmd := a.processTMYaziCD(ev.URL); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case tm.YaziEventHover:
+		a.processTMYaziHover(ev.URL)
+	}
+	return tea.Batch(cmds...)
+}
 
+func (a *App) handleTMYaziCD(dir string) tea.Cmd {
+	return a.processTMYaziCD(dir)
+}
+
+func (a *App) processTMYaziCD(dir string) tea.Cmd {
 	cleanDir := filepath.Clean(dir)
-	// Ignore echo from our own `ya emit-to` cd call to prevent feedback loops.
+	// Ignore echo from our own `ya emit-to` cd/reveal call to prevent feedback loops.
 	if a.tmLastEmittedPath != "" && cleanDir == a.tmLastEmittedPath {
-		return tea.Batch(cmds...)
+		return nil
 	}
 
 	newTC, err := a.engine.ResolveContext(cleanDir)
 	if err != nil || newTC.Dataset != a.tc.Dataset {
-		return tea.Batch(cmds...)
+		return nil
 	}
 
 	relChanged := newTC.RelPath != a.tc.RelPath
@@ -201,9 +269,11 @@ func (a *App) handleTMYaziCD(dir string) tea.Cmd {
 	a.tc.IsDir = true
 
 	if relChanged {
+		a.tmHoveredName = ""
+		a.tmFallbackDir = ""
+		a.tmFallbackAutoHover = ""
 		a.statusMsg = fmt.Sprintf("Synced: %s", displayRelOrRoot(newTC.RelPath))
-		cmds = append(cmds, a.loadSnapshotsCmd())
-		return tea.Batch(cmds...)
+		return a.loadSnapshotsCmd()
 	}
 
 	// Same RelPath, different snapshot or LIVE: move sidebar cursor to match Yazi.
@@ -217,7 +287,52 @@ func (a *App) handleTMYaziCD(dir string) tea.Cmd {
 			}
 		}
 	}
-	return tea.Batch(cmds...)
+	return nil
+}
+
+func (a *App) processTMYaziHover(hoveredPath string) {
+	if strings.TrimSpace(hoveredPath) == "" {
+		return
+	}
+	cleanPath := filepath.Clean(hoveredPath)
+	dir := filepath.Dir(cleanPath)
+	base := filepath.Base(cleanPath)
+	if base == "" || base == "." || base == "/" {
+		return
+	}
+
+	// When we fell back to `cd` (because the desired file/subdir was missing in this snapshot),
+	// Yazi automatically hovers the first entry (often emitting duplicate hover lines). Ignore
+	// that initial auto-hover so tmHoveredName stays intact when stepping back to snapshots
+	// where the original file exists. If the user manually moves the cursor to a DIFFERENT item
+	// inside the fallback directory, accept it as the new tracked file.
+	if a.tmFallbackDir != "" && dir == a.tmFallbackDir {
+		if a.tmFallbackAutoHover == "" {
+			a.tmFallbackAutoHover = base
+			return
+		}
+		if base == a.tmFallbackAutoHover {
+			return
+		}
+		// User manually moved cursor inside the fallback dir.
+		desired, _ := a.tmDesiredAndFloorDir()
+		if dir == desired {
+			a.tmHoveredName = base
+			a.tmFallbackDir = ""
+			a.tmFallbackAutoHover = ""
+		}
+		return
+	}
+
+	desired, _ := a.tmDesiredAndFloorDir()
+	if dir == desired {
+		a.tmHoveredName = base
+		return
+	}
+	// Fallback check via ResolveContext in case hover arrived while viewing LIVE or another snap of same RelPath.
+	if newTC, err := a.engine.ResolveContext(dir); err == nil && newTC.Dataset == a.tc.Dataset && newTC.RelPath == a.tc.RelPath {
+		a.tmHoveredName = base
+	}
 }
 
 func displayRelOrRoot(rel string) string {

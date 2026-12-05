@@ -75,6 +75,10 @@ type tmYaziCDMsg struct {
 	dir string
 }
 
+type tmYaziEventMsg struct {
+	ev tm.YaziEvent
+}
+
 type tmEmitDoneMsg struct {
 	err error
 }
@@ -212,17 +216,21 @@ type App struct {
 	historyCancel context.CancelFunc
 
 	// Time Machine embedded-Yazi sidebar state.
-	tmSidebar         bool
-	tmYaziID          string
-	tmTmuxSocket      string
-	tmCursor          int // 0 = LIVE, 1..N = visibleSnapshots()[idx-1]
-	tmLastEmittedPath string
-	tmEmitFn          func(ctx context.Context, clientID, targetDir string) error
-	tmFocusRightFn    func(tmuxSocket string) error
-	tmCDCh            chan string
-	tmWatchCancel     context.CancelFunc
-	tmEmitCancel      context.CancelFunc
-	tmEmitDebounceID  int
+	tmSidebar           bool
+	tmYaziID            string
+	tmTmuxSocket        string
+	tmCursor            int // 0 = LIVE, 1..N = visibleSnapshots()[idx-1]
+	tmLastEmittedPath   string
+	tmHoveredName       string // basename of currently hovered file/dir in Yazi for file-level reveal across snapshots
+	tmFallbackDir       string // dir emitted via fallback cd when target file/dir was missing in snapshot
+	tmFallbackAutoHover string // first auto-hovered basename in tmFallbackDir (ignored to preserve tmHoveredName)
+	tmEmitFn            func(ctx context.Context, clientID, targetDir string) error
+	tmRevealFn          func(ctx context.Context, clientID, targetPath string) error
+	tmFocusRightFn      func(tmuxSocket string) error
+	tmEventCh           chan tm.YaziEvent
+	tmWatchCancel       context.CancelFunc
+	tmEmitCancel        context.CancelFunc
+	tmEmitDebounceID    int
 
 	// Mouse double-click tracking.
 	lastClickTime time.Time
@@ -276,6 +284,7 @@ func NewApp(engine core.Engine, cfg *config.Config, tc core.TargetContext) *App 
 		historyRelPath:    historyRelPath,
 		historyCompareLiv: true,
 		tmEmitFn:          tm.EmitYaziCD,
+		tmRevealFn:        tm.EmitYaziReveal,
 		tmFocusRightFn:    tm.FocusRightPane,
 	}
 }
@@ -293,6 +302,12 @@ func (a *App) SetTMSidebar(yaziID, tmuxSocket string) {
 	a.view = viewWorkspace
 	a.focus = paneSnapshots
 	a.tmCursor = 0
+	if !a.tc.IsDir && a.tc.LivePath != "" {
+		a.tmHoveredName = filepath.Base(a.tc.LivePath)
+		a.tc.LivePath = filepath.Dir(a.tc.LivePath)
+		a.tc.RelPath = normalizeRelPath(path.Dir(normalizeRelPath(a.tc.RelPath)))
+		a.tc.IsDir = true
+	}
 }
 
 // Run launches the Bubble Tea program with alt-screen and optional mouse support.
@@ -380,6 +395,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tmYaziCDMsg:
 		return a, a.handleTMYaziCD(msg.dir)
+
+	case tmYaziEventMsg:
+		return a, a.handleTMYaziEvent(msg.ev)
 
 	case snapshotsLoadedMsg:
 		if msg.reqID != a.snapReqID {

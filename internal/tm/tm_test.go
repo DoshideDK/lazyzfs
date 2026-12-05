@@ -34,10 +34,10 @@ func TestBuildTmuxConfDisablesPrefixAndAvoidsAltHJKL(t *testing.T) {
 
 func TestParseYaSubCDLine(t *testing.T) {
 	cases := []struct {
-		name     string
-		line     string
-		wantID   string
-		wantURL  string
+		name      string
+		line      string
+		wantID    string
+		wantURL   string
 		wantMatch bool
 	}{
 		{
@@ -83,6 +83,56 @@ func TestParseYaSubCDLine(t *testing.T) {
 			if ok != tc.wantMatch || got != tc.wantURL {
 				t.Fatalf("ParseYaSubCDLine(%q, %q) = (%q, %v), want (%q, %v)",
 					tc.line, tc.wantID, got, ok, tc.wantURL, tc.wantMatch)
+			}
+		})
+	}
+}
+
+func TestParseYaSubEventLine(t *testing.T) {
+	cases := []struct {
+		name      string
+		line      string
+		wantID    string
+		wantKind  YaziEventKind
+		wantURL   string
+		wantMatch bool
+	}{
+		{
+			name:      "hover event matches",
+			line:      `hover,0,77777,{"tab":1,"url":"/mnt/tank/proj/main.go"}`,
+			wantID:    "77777",
+			wantKind:  YaziEventHover,
+			wantURL:   "/mnt/tank/proj/main.go",
+			wantMatch: true,
+		},
+		{
+			name:      "hover null url ignored",
+			line:      `hover,0,77777,{"tab":1,"url":null}`,
+			wantID:    "77777",
+			wantMatch: false,
+		},
+		{
+			name:      "cd event matches",
+			line:      `cd,0,77777,{"tab":1,"url":"/mnt/tank/proj"}`,
+			wantID:    "77777",
+			wantKind:  YaziEventCD,
+			wantURL:   "/mnt/tank/proj",
+			wantMatch: true,
+		},
+		{
+			name:      "unknown event ignored",
+			line:      `rename,0,77777,{"tab":1,"url":"/mnt/tank/proj/a"}`,
+			wantID:    "77777",
+			wantMatch: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ParseYaSubEventLine(tc.line, tc.wantID)
+			if ok != tc.wantMatch || got.Kind != tc.wantKind || got.URL != tc.wantURL {
+				t.Fatalf("ParseYaSubEventLine(%q, %q) = (%+v, %v), want ({%q %q}, %v)",
+					tc.line, tc.wantID, got, ok, tc.wantKind, tc.wantURL, tc.wantMatch)
 			}
 		})
 	}

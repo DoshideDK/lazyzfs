@@ -240,7 +240,7 @@ func TestMouseTMSidebar(t *testing.T) {
 	}
 
 	app.Update(tea.WindowSizeMsg{Width: 36, Height: 24})
-	runCmd(app, app.Init())
+	runCmd(app, app.loadSnapshotsCmd())
 	// Show all snapshots (0=LIVE, 1=HEAD, 2=HEAD~1, 3=HEAD~2).
 	runCmd(app, sendKey(app, "f"))
 

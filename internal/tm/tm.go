@@ -74,6 +74,7 @@ func Run(opts Options) error {
 			initialDir = "."
 		}
 	}
+	yaziTarget := initialDir
 	if info, err := os.Stat(initialDir); err == nil && !info.IsDir() {
 		initialDir = filepath.Dir(initialDir)
 	}
@@ -95,7 +96,7 @@ func Run(opts Options) error {
 	}
 
 	sidebarArgs := BuildSidebarArgs(opts, selfBin, clientID, socketName)
-	yaziArgs := BuildYaziArgs(yaziBin, clientID, opts.CWDFile, initialDir)
+	yaziArgs := BuildYaziArgs(yaziBin, clientID, opts.CWDFile, yaziTarget)
 
 	sidebarCmd := ShellJoin(sidebarArgs)
 	yaziCmd := ShellJoin(yaziArgs)
@@ -227,6 +228,16 @@ func EmitYaziCD(ctx context.Context, clientID, targetDir string) error {
 	return cmd.Run()
 }
 
+// EmitYaziReveal sends a DDS `reveal` command to the target Yazi instance so it navigates to
+// targetPath's parent directory and keeps the cursor hovered precisely on targetPath.
+func EmitYaziReveal(ctx context.Context, clientID, targetPath string) error {
+	if clientID == "" || targetPath == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "ya", "emit-to", clientID, "reveal", targetPath)
+	return cmd.Run()
+}
+
 // FocusRightPane moves focus inside the ephemeral tmux session to the right-hand Yazi pane.
 func FocusRightPane(tmuxSocket string) error {
 	if tmuxSocket == "" {
@@ -237,46 +248,73 @@ func FocusRightPane(tmuxSocket string) error {
 	return cmd.Run()
 }
 
-type yaCDPayload struct {
+// YaziEventKind identifies a subscribed Yazi DDS event type.
+type YaziEventKind string
+
+const (
+	YaziEventCD    YaziEventKind = "cd"
+	YaziEventHover YaziEventKind = "hover"
+)
+
+// YaziEvent represents a parsed DDS event from `ya sub cd,hover`.
+type YaziEvent struct {
+	Kind YaziEventKind
+	URL  string
+}
+
+type yaURLPayload struct {
 	URL string `json:"url"`
 }
 
-// ParseYaSubCDLine parses one stdout line from `ya sub cd`, formatted as:
+// ParseYaSubEventLine parses one stdout line from `ya sub cd,hover`, formatted as:
 //
 //	cd,<timestamp>,<sender_id>,{"tab":1,"url":"/path/to/dir"}
+//	hover,<timestamp>,<sender_id>,{"tab":1,"url":"/path/to/dir/file.txt"}
 //
-// It returns (url, true) only when the event kind is "cd", sender_id matches wantClientID
-// (or wantClientID is empty), and a non-empty URL is present.
-func ParseYaSubCDLine(line, wantClientID string) (string, bool) {
+// Events with null/empty URLs (e.g. transient hover=null during directory switches),
+// mismatched sender_id, or unrecognized kinds return (YaziEvent{}, false).
+func ParseYaSubEventLine(line, wantClientID string) (YaziEvent, bool) {
 	line = strings.TrimSpace(line)
 	if line == "" {
-		return "", false
+		return YaziEvent{}, false
 	}
 	parts := strings.SplitN(line, ",", 4)
 	if len(parts) != 4 {
-		return "", false
+		return YaziEvent{}, false
 	}
-	if strings.TrimSpace(parts[0]) != "cd" {
-		return "", false
+	kind := YaziEventKind(strings.TrimSpace(parts[0]))
+	if kind != YaziEventCD && kind != YaziEventHover {
+		return YaziEvent{}, false
 	}
 	senderID := strings.TrimSpace(parts[2])
 	if wantClientID != "" && senderID != wantClientID {
-		return "", false
+		return YaziEvent{}, false
 	}
-	var payload yaCDPayload
+	var payload yaURLPayload
 	if err := json.Unmarshal([]byte(parts[3]), &payload); err != nil {
-		return "", false
+		return YaziEvent{}, false
 	}
 	if payload.URL == "" {
-		return "", false
+		return YaziEvent{}, false
 	}
-	return payload.URL, true
+	return YaziEvent{Kind: kind, URL: payload.URL}, true
 }
 
-// WatchYaziCD subscribes to `ya sub cd` and invokes onCD whenever the target Yazi instance
-// changes directory. It exits cleanly when ctx is canceled or `ya` is unavailable.
-func WatchYaziCD(ctx context.Context, clientID string, onCD func(dir string)) {
-	if clientID == "" || onCD == nil {
+// ParseYaSubCDLine parses one stdout line from `ya sub cd`.
+func ParseYaSubCDLine(line, wantClientID string) (string, bool) {
+	ev, ok := ParseYaSubEventLine(line, wantClientID)
+	if !ok || ev.Kind != YaziEventCD {
+		return "", false
+	}
+	return ev.URL, true
+}
+
+// WatchYaziEvents subscribes to `ya sub cd,hover` and invokes onEvent whenever the target Yazi
+// instance changes directory or hovers a file. If `ya sub` exits before ctx is canceled (for
+// example because Yazi hasn't created its DDS socket yet on startup), it retries with a short
+// backoff until ctx is canceled.
+func WatchYaziEvents(ctx context.Context, clientID string, onEvent func(YaziEvent)) {
+	if clientID == "" || onEvent == nil {
 		return
 	}
 	yaBin, err := exec.LookPath("ya")
@@ -284,27 +322,54 @@ func WatchYaziCD(ctx context.Context, clientID string, onCD func(dir string)) {
 		return
 	}
 
-	cmd := exec.CommandContext(ctx, yaBin, "sub", "cd")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return
-	}
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
-		return
-	}
-
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
-	for scanner.Scan() {
+	for {
 		if ctx.Err() != nil {
-			break
+			return
 		}
-		if dir, ok := ParseYaSubCDLine(scanner.Text(), clientID); ok {
-			onCD(dir)
+		cmd := exec.CommandContext(ctx, yaBin, "sub", "cd,hover")
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return
+		}
+		cmd.Stderr = io.Discard
+		if err := cmd.Start(); err != nil {
+			return
+		}
+
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+		for scanner.Scan() {
+			if ctx.Err() != nil {
+				break
+			}
+			if ev, ok := ParseYaSubEventLine(scanner.Text(), clientID); ok {
+				onEvent(ev)
+			}
+		}
+		_ = cmd.Wait()
+
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	_ = cmd.Wait()
+}
+
+// WatchYaziCD subscribes to `ya sub cd` and invokes onCD whenever the target Yazi instance
+// changes directory.
+func WatchYaziCD(ctx context.Context, clientID string, onCD func(dir string)) {
+	if onCD == nil {
+		return
+	}
+	WatchYaziEvents(ctx, clientID, func(ev YaziEvent) {
+		if ev.Kind == YaziEventCD {
+			onCD(ev.URL)
+		}
+	})
 }
 
 // ShellJoin quotes each argument safely for POSIX sh execution (used by tmux command strings).
