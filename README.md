@@ -7,8 +7,9 @@
 - **Lazygit 风格多面板 TUI**：Snapshots 时间轴（默认按当前递归目录变更去重）、Changed Files / 完整目录树、彩色 Diff / 原文预览、单文件 GitHub History 视图。
 - **任意对比与安全恢复**：支持 `快照 ↔ LIVE`、`快照 A ↔ 快照 B`（`space` 固定基准）；恢复支持 `Soft` / `Hard`（`--delete`）、`Dry-Run` 预览、恢复前自动创建 `@pre-restore_*` 安全快照。
 - **外部工具无缝接力**：一键唤起 `yazi` 浏览快照目录、`nvim -d` 交互合并、`$SHELL` 进入快照子会话。
-- **全套 CLI + Zsh 补全**：一条 `eval "$(lazyzfs init zsh)"` 获得 `lz`、`zr`、`zcommit`、`zdrop`、`zlog`、`zdiff`、`zwd`/`zs`、`zl` 及 `HEAD~N` 补全。
-- **Yazi 原生 Time Machine**：配合 `lazyzfs step` 与 Yazi 插件，在原生 Yazi 里按 `[` / `]` 原地穿越目录历史快照、`T` 弹出完整选择器。
+- **全套 CLI + Zsh 补全**：一条 `eval "$(lazyzfs init zsh)"` 获得 `lz`、`ztm`、`zr`、`zcommit`、`zdrop`、`zlog`、`zdiff`、`zwd`/`zs`、`zl` 及 `HEAD~N` 补全。
+- **Time Machine 嵌入式 Yazi 模式（`lazyzfs tm` / `ztm`）**：左栏极简快照时间轴 + 右栏原生满血 `yazi`（支持图片预览/插件），通过 Yazi DDS (`ya emit-to` / `ya sub cd`) 双向实时联动；独立匿名 `tmux` 会话（禁用 prefix、隐藏状态栏、不抢占外层 `tmux` 和 `Alt+hjkl`），`F6` / `Tab` / 鼠标切焦点。
+- **Yazi 原生 Time Machine 插件**：配合 `lazyzfs step` 与 Yazi 插件，在原生 Yazi 里按 `[` / `]` 原地穿越目录历史快照、`T` 弹出完整选择器。
 - **零硬编码可配置**：所有快捷键、外部工具、提权策略均通过 `~/.config/lazyzfs/config.toml` 自定义。
 
 ---
@@ -43,6 +44,7 @@ make deploy HOST=truenas
 | 命令 | 说明 |
 | :--- | :--- |
 | `lz [path]` | 启动 TUI，退出时自动 `cd` 到选中的快照/目录 |
+| `ztm [--width PCT] [path]` | 启动 Time Machine 模式（左侧时间轴 + 右侧嵌入式 Yazi），退出自动 `cd` |
 | `zlog [path]` | 列出当前路径对应的 `HEAD` / `HEAD~N` 快照 |
 | `zdiff [-s HEAD~N] [path...]` | 对比快照与 Live 差异 |
 | `zhistory <file>` | 查看单文件去重变更历史 |
@@ -68,7 +70,17 @@ make deploy HOST=truenas
 | | `r` / `e` / `y` | 恢复选中项 / `nvim -d` 交互合并 / `yazi` 打开 |
 | **Preview** | `v` / `z` | 切换 Diff 与原文视图 / 全屏缩放 |
 
-### 3. Yazi 原生 Time Machine 插件
+### 3. Time Machine 嵌入式 Yazi 模式（`lazyzfs tm` / `ztm`）
+
+```bash
+lazyzfs tm [path]          # 默认左侧 28% 时间轴 + 右侧 72% 原生 Yazi
+lazyzfs tm --width 24 .    # 自定义左侧时间轴宽度百分比（18-50）
+```
+
+- **双向实时联动**：左侧 `j`/`k` 切换 `LIVE` 与历史快照，右侧 Yazi 通过 `ya emit-to` 毫秒级原地穿越；右侧 Yazi 钻进子目录时，左侧通过 `ya sub cd` 自动切换为该子目录的快照时间轴。
+- **嵌套 tmux 零冲突**：内部使用独立 socket + `prefix None` + `status off` + `escape-time 0`，完全不拦截外层总控 `tmux` 的 prefix 和 `Alt+h/j/k/l`；使用 `F6`（或左侧按 `Tab`/`Enter`、鼠标点击）切换左右焦点，退出任意一侧自动关闭会话。
+
+### 4. Yazi 原生 Time Machine 插件
 
 配合 `lazyzfs step <older|newer|live> [path]`（默认按当前目录递归去重）：
 - `[` / `]`：在 Yazi 中向更早 / 更新的有效快照穿越（顶栏右上角自动显示 `⏱ @<snap>`）

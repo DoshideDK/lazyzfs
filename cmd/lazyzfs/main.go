@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/DoshideDK/lazyzfs/internal/backend"
 	"github.com/DoshideDK/lazyzfs/internal/cli"
 	"github.com/DoshideDK/lazyzfs/internal/config"
 	"github.com/DoshideDK/lazyzfs/internal/core"
+	"github.com/DoshideDK/lazyzfs/internal/tm"
 	"github.com/DoshideDK/lazyzfs/internal/tui"
 )
 
@@ -27,6 +29,9 @@ func main() {
 		noTUI              bool
 		noElevate          bool
 		showVersion        bool
+		tmSidebar          bool
+		tmYaziID           string
+		tmTmuxSocket       string
 	)
 
 	flag.StringVar(&configPath, "config", "", "Path to custom config.toml")
@@ -38,9 +43,13 @@ func main() {
 	flag.BoolVar(&noTUI, "no-tui", false, "With --mock-demo, print summary instead of launching TUI")
 	flag.BoolVar(&noElevate, "no-elevate", false, "Disable automatic passwordless sudo self-elevation")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
+	flag.BoolVar(&tmSidebar, "tm-sidebar", false, "Internal: launch timeline sidebar synced with Yazi (used by `lazyzfs tm`)")
+	flag.StringVar(&tmYaziID, "tm-yazi-id", "", "Internal: Yazi client ID for DDS sync")
+	flag.StringVar(&tmTmuxSocket, "tm-tmux-socket", "", "Internal: ephemeral tmux socket name for pane focus")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] [path]                               Launch interactive TUI (default: current directory)\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] tm [--width PCT] [path]              Launch Time Machine mode (Timeline + embedded Yazi)\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] log [path]                           List snapshots (HEAD~N) for path\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] history [--all] <file>               Show deduplicated version history for a file\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] diff [-s ref] [path ...]             Show colored diff against a snapshot\n")
@@ -78,11 +87,11 @@ func main() {
 
 	args := flag.Args()
 	subcmd := ""
-	if len(args) > 0 && cli.IsSubcommand(args[0]) {
+	if len(args) > 0 && (cli.IsSubcommand(args[0]) || args[0] == "tm") {
 		subcmd = args[0]
 	}
 	isMock := mockDemoDir != "" || mockDir != ""
-	maybeElevate(cfg.Privilege.AutoElevate, noElevate, isMock, subcmd)
+	maybeElevate(cfg.Privilege.AutoElevate, noElevate || tmSidebar, isMock, subcmd)
 
 	var b backend.Backend
 	var defaultTarget string
@@ -120,6 +129,11 @@ func main() {
 
 	svc := core.NewService(b)
 
+	if len(args) > 0 && args[0] == "tm" {
+		runTMSubcommand(svc, args[1:], defaultTarget, configPath, cwdFile, mockDir, mockDemoDir, noElevate)
+		return
+	}
+
 	if len(args) > 0 && cli.IsSubcommand(args[0]) {
 		code := cli.Run(svc, cfg, args, defaultTarget, os.Stdout, os.Stderr)
 		if code != 0 {
@@ -136,7 +150,79 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := tui.RunWithOptions(svc, cfg, tc, cwdFile); err != nil {
+	if err := tui.RunWithConfig(svc, cfg, tc, tui.RunOptions{
+		CWDFile:      cwdFile,
+		TMSidebar:    tmSidebar,
+		TMYaziID:     tmYaziID,
+		TMTmuxSocket: tmTmuxSocket,
+	}); err != nil {
+		fatal(err)
+	}
+}
+
+func runTMSubcommand(svc core.Engine, args []string, defaultTarget, configPath, cwdFile, mockDir, mockDemoDir string, noElevate bool) {
+	sidebarPct := tm.DefaultSidebarPercent
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-h" || a == "--help":
+			fmt.Println("Usage: lazyzfs tm [--width PCT] [path]")
+			fmt.Println("  Launch Time Machine mode with left snapshot timeline and right embedded Yazi.")
+			fmt.Println("  Focus switch: F6 (or Tab/Enter from timeline, or mouse click).")
+			return
+		case a == "-w" || a == "--width":
+			if i+1 >= len(args) {
+				fatal(fmt.Errorf("%s requires a percentage (18-50)", a))
+			}
+			i++
+			v, err := strconv.Atoi(args[i])
+			if err != nil {
+				fatal(fmt.Errorf("invalid width %q: %w", args[i], err))
+			}
+			sidebarPct = v
+		case strings.HasPrefix(a, "--width="):
+			v, err := strconv.Atoi(strings.TrimPrefix(a, "--width="))
+			if err != nil {
+				fatal(fmt.Errorf("invalid width %q: %w", a, err))
+			}
+			sidebarPct = v
+		case a == "--":
+			pos = append(pos, args[i+1:]...)
+			i = len(args)
+		case strings.HasPrefix(a, "-"):
+			fatal(fmt.Errorf("unknown flag %q for tm", a))
+		default:
+			pos = append(pos, a)
+		}
+	}
+
+	target := pickTarget(pos, defaultTarget)
+	tc, err := svc.ResolveContext(target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Hint: run inside a ZFS dataset, or try: lazyzfs --mock-demo /tmp/lazyzfs-demo tm\n")
+		os.Exit(1)
+	}
+
+	initialDir := tc.LivePath
+	if tc.InitialSnap != "" {
+		initialDir = core.SnapshotTargetPath(tc.Mountpoint, tc.InitialSnap, tc.RelPath)
+	}
+	effectiveMockDir := mockDir
+	if effectiveMockDir == "" && mockDemoDir != "" {
+		effectiveMockDir = tc.Mountpoint
+	}
+
+	if err := tm.Run(tm.Options{
+		TargetPath:     target,
+		InitialDir:     initialDir,
+		ConfigPath:     configPath,
+		CWDFile:        cwdFile,
+		MockDir:        effectiveMockDir,
+		SidebarPercent: sidebarPct,
+		NoElevate:      noElevate,
+	}); err != nil {
 		fatal(err)
 	}
 }

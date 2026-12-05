@@ -873,3 +873,78 @@ func TestNonBlockingChangedOnlyAndDiffCache(t *testing.T) {
 		t.Fatalf("expected cache cleared on refresh (3 diffCalls), got %d", len(eng.diffCalls))
 	}
 }
+
+func TestTMSidebarBidirectionalSyncAndFocus(t *testing.T) {
+	tmp := t.TempDir()
+	liveProj := filepath.Join(tmp, "proj")
+	snap1Proj := filepath.Join(tmp, ".zfs", "snapshot", "20261205_120000", "proj")
+	snap2Proj := filepath.Join(tmp, ".zfs", "snapshot", "20261205_100000", "proj")
+	for _, d := range []string{liveProj, snap1Proj, snap2Proj} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	eng := newStubEngine()
+	eng.snaps[0].SnapPath = snap1Proj
+	eng.snaps[2].SnapPath = snap2Proj
+
+	tc := core.TargetContext{
+		Dataset:    "tank/home",
+		Mountpoint: tmp,
+		RelPath:    "/proj",
+		LivePath:   liveProj,
+		IsDir:      true,
+	}
+
+	app := NewApp(eng, config.DefaultConfig(), tc)
+	app.debounceDelay = 0
+	app.SetTMSidebar("9999", "lazyzfs-tm-test")
+
+	var emitted []string
+	var focusedRight int
+	app.tmEmitFn = func(ctx context.Context, clientID, targetDir string) error {
+		emitted = append(emitted, clientID+":"+targetDir)
+		return nil
+	}
+	app.tmFocusRightFn = func(tmuxSocket string) error {
+		if tmuxSocket == "lazyzfs-tm-test" {
+			focusedRight++
+		}
+		return nil
+	}
+
+	// Load snapshots (avoid spawning real `ya sub` watcher in unit test).
+	runCmd(app, app.loadSnapshotsCmd())
+	if app.tmCursor != 0 {
+		t.Fatalf("expected initial tmCursor=0 (LIVE), got %d", app.tmCursor)
+	}
+	if len(eng.diffCalls) != 0 {
+		t.Fatalf("expected TM sidebar not to run unnecessary DiffDirectory calls, got %d", len(eng.diffCalls))
+	}
+	if !strings.Contains(app.View(), "LIVE (current)") || !strings.Contains(app.View(), "F6/Tab") {
+		t.Errorf("expected TM sidebar view to render LIVE item and F6/Tab hint, got:\n%s", app.View())
+	}
+
+	// Move down to HEAD -> should emit Yazi cd to snap1Proj.
+	runCmd(app, sendKey(app, "j"))
+	if app.tmCursor != 1 {
+		t.Fatalf("expected tmCursor=1, got %d", app.tmCursor)
+	}
+	if len(emitted) != 1 || emitted[0] != "9999:"+snap1Proj {
+		t.Fatalf("expected emit to snap1Proj, got %v", emitted)
+	}
+
+	// Echo from our own cd must be ignored (no loop / no cursor reset).
+	_, echoCmd := app.Update(tmYaziCDMsg{dir: snap1Proj})
+	runCmd(app, echoCmd)
+	if app.tmCursor != 1 {
+		t.Fatalf("expected echo cd to keep tmCursor=1, got %d", app.tmCursor)
+	}
+
+	// Press Tab -> focuses right Yazi pane via tmux socket.
+	runCmd(app, sendKey(app, "tab"))
+	if focusedRight != 1 {
+		t.Fatalf("expected Tab to focus right Yazi pane once, got %d", focusedRight)
+	}
+}

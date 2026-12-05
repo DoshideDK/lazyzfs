@@ -19,9 +19,9 @@ func shouldAttemptElevate(autoElevate, noElevateFlag, isMock bool, subcmd string
 	if getenv(envNoElevate) == "1" || getenv(envElevated) == "1" {
 		return false
 	}
-	// Skip elevation for lightweight read-only shell/Yazi helpers so they stay instant (<30ms).
+	// Skip elevation for lightweight read-only shell/Yazi helpers and `tm` (which spawns user-owned tmux + yazi).
 	switch subcmd {
-	case "init", "complete-snaps", "path", "step":
+	case "init", "complete-snaps", "path", "step", "tm":
 		return false
 	}
 	return true

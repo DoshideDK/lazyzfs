@@ -18,6 +18,7 @@ import (
 	"github.com/DoshideDK/lazyzfs/internal/backend"
 	"github.com/DoshideDK/lazyzfs/internal/config"
 	"github.com/DoshideDK/lazyzfs/internal/core"
+	"github.com/DoshideDK/lazyzfs/internal/tm"
 )
 
 type viewMode int
@@ -64,6 +65,26 @@ type diffDebounceMsg struct {
 
 type previewDebounceMsg struct {
 	id int
+}
+
+type tmEmitDebounceMsg struct {
+	id int
+}
+
+type tmYaziCDMsg struct {
+	dir string
+}
+
+type tmEmitDoneMsg struct {
+	err error
+}
+
+// RunOptions configures TUI startup behavior.
+type RunOptions struct {
+	CWDFile      string
+	TMSidebar    bool
+	TMYaziID     string
+	TMTmuxSocket string
 }
 
 type diffCacheKey struct {
@@ -189,6 +210,19 @@ type App struct {
 	previewCancel context.CancelFunc
 	historyReqID  int
 	historyCancel context.CancelFunc
+
+	// Time Machine embedded-Yazi sidebar state.
+	tmSidebar         bool
+	tmYaziID          string
+	tmTmuxSocket      string
+	tmCursor          int // 0 = LIVE, 1..N = visibleSnapshots()[idx-1]
+	tmLastEmittedPath string
+	tmEmitFn          func(ctx context.Context, clientID, targetDir string) error
+	tmFocusRightFn    func(tmuxSocket string) error
+	tmCDCh            chan string
+	tmWatchCancel     context.CancelFunc
+	tmEmitCancel      context.CancelFunc
+	tmEmitDebounceID  int
 }
 
 // NewApp constructs a new Bubble Tea App model.
@@ -236,12 +270,24 @@ func NewApp(engine core.Engine, cfg *config.Config, tc core.TargetContext) *App 
 		previewMode:       core.DiffModeUnified,
 		historyRelPath:    historyRelPath,
 		historyCompareLiv: true,
+		tmEmitFn:          tm.EmitYaziCD,
+		tmFocusRightFn:    tm.FocusRightPane,
 	}
 }
 
 // SetCWDFile configures a file path where the active snapshot directory is written on clean quit.
 func (a *App) SetCWDFile(path string) {
 	a.cwdFile = path
+}
+
+// SetTMSidebar enables Time Machine sidebar mode synced with an external Yazi instance.
+func (a *App) SetTMSidebar(yaziID, tmuxSocket string) {
+	a.tmSidebar = true
+	a.tmYaziID = yaziID
+	a.tmTmuxSocket = tmuxSocket
+	a.view = viewWorkspace
+	a.focus = paneSnapshots
+	a.tmCursor = 0
 }
 
 // Run launches the Bubble Tea program with alt-screen and optional mouse support.
@@ -251,11 +297,19 @@ func Run(engine core.Engine, cfg *config.Config, tc core.TargetContext) error {
 
 // RunWithOptions launches the Bubble Tea program with optional CWDFile output on clean quit.
 func RunWithOptions(engine core.Engine, cfg *config.Config, tc core.TargetContext, cwdFile string) error {
+	return RunWithConfig(engine, cfg, tc, RunOptions{CWDFile: cwdFile})
+}
+
+// RunWithConfig launches the Bubble Tea program with full RunOptions.
+func RunWithConfig(engine core.Engine, cfg *config.Config, tc core.TargetContext, runOpts RunOptions) error {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
 	app := NewApp(engine, cfg, tc)
-	app.SetCWDFile(cwdFile)
+	app.SetCWDFile(runOpts.CWDFile)
+	if runOpts.TMSidebar {
+		app.SetTMSidebar(runOpts.TMYaziID, runOpts.TMTmuxSocket)
+	}
 	opts := []tea.ProgramOption{tea.WithAltScreen()}
 	if cfg.UI.Mouse {
 		opts = append(opts, tea.WithMouseCellMotion())
@@ -267,6 +321,13 @@ func RunWithOptions(engine core.Engine, cfg *config.Config, tc core.TargetContex
 
 // Init kicks off initial asynchronous data loading.
 func (a *App) Init() tea.Cmd {
+	if a.tmSidebar {
+		cmds := []tea.Cmd{a.loadSnapshotsCmd()}
+		if cmd := a.startTMWatcherCmd(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return tea.Batch(cmds...)
+	}
 	if a.view == viewHistory {
 		return a.loadHistoryCmd(a.historyRelPath)
 	}
@@ -300,6 +361,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 
+	case tmEmitDebounceMsg:
+		if msg.id == a.tmEmitDebounceID {
+			return a, a.emitSelectedTMDirCmd()
+		}
+		return a, nil
+
+	case tmEmitDoneMsg:
+		if msg.err != nil && !errors.Is(msg.err, context.Canceled) {
+			a.statusErr = fmt.Sprintf("yazi sync: %v", msg.err)
+		}
+		return a, nil
+
+	case tmYaziCDMsg:
+		return a, a.handleTMYaziCD(msg.dir)
+
 	case snapshotsLoadedMsg:
 		if msg.reqID != a.snapReqID {
 			return a, nil
@@ -320,6 +396,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
+		}
+		if a.tmSidebar {
+			return a, a.onTMSnapshotsLoaded()
 		}
 		var cmds []tea.Cmd
 		if len(a.snapshots) == 0 {
@@ -375,6 +454,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.changedSnapCache[msg.targetRel] = msg.snapSet
 		a.changedSnapNames = msg.snapSet
+
+		if a.tmSidebar {
+			return a, a.onTMChangedSnapsLoaded(prevSnapName)
+		}
 
 		visible := a.visibleSnapshots()
 		if len(visible) == 0 {
@@ -773,6 +856,9 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case config.ActionFocusNext:
+		if a.tmSidebar {
+			return a, a.focusRightYaziCmd()
+		}
 		if a.view == viewHistory {
 			if a.focus == panePreview {
 				a.focus = paneSnapshots
@@ -785,6 +871,9 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case config.ActionFocusPrev:
+		if a.tmSidebar {
+			return a, a.focusRightYaziCmd()
+		}
 		if a.view == viewHistory {
 			if a.focus == panePreview {
 				a.focus = paneSnapshots
@@ -801,12 +890,18 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case config.ActionFocusFiles:
+		if a.tmSidebar {
+			return a, a.focusRightYaziCmd()
+		}
 		if a.view == viewWorkspace {
 			a.focus = paneFiles
 		}
 		return a, nil
 
 	case config.ActionFocusPreview:
+		if a.tmSidebar {
+			return a, a.focusRightYaziCmd()
+		}
 		a.focus = panePreview
 		return a, nil
 
@@ -832,10 +927,15 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 	case config.ActionSnapDrop:
 		if snap, ok := a.selectedSnapshot(); ok {
 			a.openDropModal(snap)
+		} else if a.tmSidebar && a.tmCursor == 0 {
+			a.statusMsg = "LIVE cannot be destroyed — select a snapshot first"
 		}
 		return a, nil
 
 	case config.ActionSnapPinBase:
+		if a.tmSidebar {
+			return a, nil
+		}
 		if snap, ok := a.selectedSnapshot(); ok {
 			if a.pinnedBaseSnap == snap.Snapshot.Name {
 				a.pinnedBaseSnap = ""
@@ -858,6 +958,10 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 				a.changedSnapNames = cached
 				a.changedLoading = false
 				a.statusMsg = "Filter: changed-only snapshots"
+				if a.tmSidebar {
+					a.clampTMCursor()
+					return a, a.scheduleTMEmit()
+				}
 				a.clampSnapCursor()
 				return a, a.loadDiffForSelectedSnap()
 			}
@@ -871,6 +975,10 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 		}
 		a.changedLoading = false
 		a.statusMsg = "Filter: all snapshots"
+		if a.tmSidebar {
+			a.clampTMCursor()
+			return a, a.scheduleTMEmit()
+		}
 		a.clampSnapCursor()
 		return a, a.loadDiffForSelectedSnap()
 
@@ -887,6 +995,10 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case config.ActionSnapRestoreDir:
+		if a.tmSidebar && a.tmCursor == 0 {
+			a.statusMsg = "Select a snapshot (not LIVE) to restore"
+			return a, nil
+		}
 		if snap, ok := a.selectedSnapshot(); ok {
 			opts := core.RestoreOptions{
 				Dataset:  a.tc.Dataset,
@@ -997,6 +1109,9 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 		return a, tea.Batch(cmds...)
 
 	case config.ActionFileEnter:
+		if a.tmSidebar {
+			return a, a.focusRightYaziCmd()
+		}
 		if a.fileTreeMode {
 			if entry, ok := a.selectedTreeEntry(); ok && entry.IsDir {
 				a.treeRelPath = entry.RelPath
@@ -1049,6 +1164,15 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) moveCursor(delta int) tea.Cmd {
+	if a.tmSidebar {
+		total := 1 + len(a.visibleSnapshots())
+		next := clampInt(a.tmCursor+delta, 0, total-1)
+		if next != a.tmCursor {
+			a.tmCursor = next
+			return a.scheduleTMEmit()
+		}
+		return nil
+	}
 	if a.focus == panePreview {
 		if delta > 0 {
 			a.previewVP.ScrollDown(delta)
@@ -1095,6 +1219,18 @@ func (a *App) moveCursor(delta int) tea.Cmd {
 }
 
 func (a *App) jumpCursor(top bool) tea.Cmd {
+	if a.tmSidebar {
+		total := 1 + len(a.visibleSnapshots())
+		target := 0
+		if !top {
+			target = total - 1
+		}
+		if target != a.tmCursor {
+			a.tmCursor = target
+			return a.scheduleTMEmit()
+		}
+		return nil
+	}
 	if a.focus == panePreview {
 		if top {
 			a.previewVP.GotoTop()
@@ -1163,6 +1299,10 @@ func (a *App) pageCursor(dir int) tea.Cmd {
 }
 
 func (a *App) onSelectionChanged() tea.Cmd {
+	if a.tmSidebar {
+		a.clampTMCursor()
+		return a.scheduleTMEmit()
+	}
 	if a.view == viewHistory {
 		return a.loadPreviewForCurrentSelection()
 	}
@@ -1189,6 +1329,12 @@ func (a *App) cancelAll() {
 	}
 	if a.historyCancel != nil {
 		a.historyCancel()
+	}
+	if a.tmWatchCancel != nil {
+		a.tmWatchCancel()
+	}
+	if a.tmEmitCancel != nil {
+		a.tmEmitCancel()
 	}
 }
 
@@ -1495,6 +1641,12 @@ func (a *App) selectedSnapshot() (core.SnapRef, bool) {
 	if len(snaps) == 0 {
 		return core.SnapRef{}, false
 	}
+	if a.tmSidebar {
+		if a.tmCursor <= 0 || a.tmCursor > len(snaps) {
+			return core.SnapRef{}, false
+		}
+		return snaps[a.tmCursor-1], true
+	}
 	idx := clampInt(a.snapCursor, 0, len(snaps)-1)
 	return snaps[idx], true
 }
@@ -1659,6 +1811,9 @@ func (a *App) clampFileCursor() {
 }
 
 func (a *App) activeSnapshotDir() string {
+	if a.tmSidebar {
+		return a.tmSelectedDir()
+	}
 	if a.view == viewHistory {
 		if ver, ok := a.selectedHistoryVersion(); ok {
 			if ver.IsDir {
@@ -1786,6 +1941,9 @@ func (a *App) View() string {
 }
 
 func (a *App) renderHeader() string {
+	if a.tmSidebar {
+		return a.renderTMHeader()
+	}
 	rel := a.tc.RelPath
 	if a.view == viewHistory && a.historyRelPath != "" {
 		rel = a.historyRelPath
@@ -1833,6 +1991,9 @@ func (a *App) renderHeader() string {
 
 func (a *App) renderBody() string {
 	bodyH := a.bodyHeight()
+	if a.tmSidebar {
+		return a.renderTMSidebarPane(a.width, bodyH)
+	}
 	if a.fullscreenPreview {
 		return a.renderPreviewPane(a.width, bodyH)
 	}
@@ -2179,6 +2340,9 @@ func (a *App) renderStatusLine() string {
 }
 
 func (a *App) renderHelpBar() string {
+	if a.tmSidebar {
+		return a.renderTMHelpBar()
+	}
 	items := a.cfg.Keymap.HelpItems(a.activeScopes()...)
 	var parts []string
 	usedW := 1

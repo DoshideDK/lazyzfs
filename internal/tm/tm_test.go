@@ -1,0 +1,141 @@
+package tm
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestBuildTmuxConfDisablesPrefixAndAvoidsAltHJKL(t *testing.T) {
+	conf := BuildTmuxConf()
+
+	for _, want := range []string{
+		"set -g prefix None",
+		"unbind-key -a",
+		"set -g status off",
+		"set -sg escape-time 0",
+		"set -g mouse on",
+		"bind-key -n F6 select-pane -t :.+",
+		`set-hook -g pane-exited "kill-server"`,
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("expected BuildTmuxConf() to contain %q", want)
+		}
+	}
+
+	for _, forbidden := range []string{"M-h", "M-l", "M-j", "M-k", "Alt+h", "Alt+l"} {
+		if strings.Contains(conf, forbidden) {
+			t.Errorf("BuildTmuxConf() must NOT bind %q (reserved for outer tmux)", forbidden)
+		}
+	}
+}
+
+func TestParseYaSubCDLine(t *testing.T) {
+	cases := []struct {
+		name     string
+		line     string
+		wantID   string
+		wantURL  string
+		wantMatch bool
+	}{
+		{
+			name:      "matching client cd event",
+			line:      `cd,0,1234567,{"tab":1,"url":"/mnt/tank/proj/src"}`,
+			wantID:    "1234567",
+			wantURL:   "/mnt/tank/proj/src",
+			wantMatch: true,
+		},
+		{
+			name:      "path containing comma and spaces",
+			line:      `cd,42,999,{"tab":1,"url":"/mnt/tank/a, b/docs"}`,
+			wantID:    "999",
+			wantURL:   "/mnt/tank/a, b/docs",
+			wantMatch: true,
+		},
+		{
+			name:      "different client id ignored",
+			line:      `cd,0,8888,{"tab":1,"url":"/mnt/tank/other"}`,
+			wantID:    "1234567",
+			wantURL:   "",
+			wantMatch: false,
+		},
+		{
+			name:      "non-cd event ignored",
+			line:      `hover,0,1234567,{"tab":1,"url":"/mnt/tank/file.txt"}`,
+			wantID:    "1234567",
+			wantURL:   "",
+			wantMatch: false,
+		},
+		{
+			name:      "malformed json ignored",
+			line:      `cd,0,1234567,{bad}`,
+			wantID:    "1234567",
+			wantURL:   "",
+			wantMatch: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ParseYaSubCDLine(tc.line, tc.wantID)
+			if ok != tc.wantMatch || got != tc.wantURL {
+				t.Fatalf("ParseYaSubCDLine(%q, %q) = (%q, %v), want (%q, %v)",
+					tc.line, tc.wantID, got, ok, tc.wantURL, tc.wantMatch)
+			}
+		})
+	}
+}
+
+func TestBuildSidebarAndYaziArgs(t *testing.T) {
+	opts := Options{
+		TargetPath: "/mnt/tank/my proj",
+		ConfigPath: "/home/dk/.config/lazyzfs/config.toml",
+		CWDFile:    "/tmp/cwd.out",
+		MockDir:    "/tmp/mock",
+	}
+	gotSidebar := BuildSidebarArgs(opts, "/usr/local/bin/lazyzfs", "4242", "lazyzfs-tm-1")
+	wantSidebar := []string{
+		"/usr/local/bin/lazyzfs",
+		"--no-elevate",
+		"--tm-sidebar",
+		"--tm-yazi-id", "4242",
+		"--tm-tmux-socket", "lazyzfs-tm-1",
+		"--config", "/home/dk/.config/lazyzfs/config.toml",
+		"--mock", "/tmp/mock",
+		"--cwd-file", "/tmp/cwd.out",
+		"/mnt/tank/my proj",
+	}
+	if !reflect.DeepEqual(gotSidebar, wantSidebar) {
+		t.Fatalf("BuildSidebarArgs mismatch:\ngot:  %#v\nwant: %#v", gotSidebar, wantSidebar)
+	}
+
+	gotYazi := BuildYaziArgs("/usr/bin/yazi", "4242", "/tmp/cwd.out", "/mnt/tank/my proj")
+	wantYazi := []string{"/usr/bin/yazi", "--client-id", "4242", "--cwd-file", "/tmp/cwd.out", "/mnt/tank/my proj"}
+	if !reflect.DeepEqual(gotYazi, wantYazi) {
+		t.Fatalf("BuildYaziArgs mismatch:\ngot:  %#v\nwant: %#v", gotYazi, wantYazi)
+	}
+
+	joined := ShellJoin(gotYazi)
+	if !strings.Contains(joined, "'/mnt/tank/my proj'") {
+		t.Fatalf("expected ShellJoin to quote path with space, got: %s", joined)
+	}
+}
+
+func TestStripEnvKeyAndNormalizePercent(t *testing.T) {
+	env := []string{"PATH=/usr/bin", "TMUX=/tmp/tmux-1000/default,123,0", "HOME=/home/dk"}
+	cleaned := StripEnvKey(env, "TMUX")
+	want := []string{"PATH=/usr/bin", "HOME=/home/dk"}
+	if !reflect.DeepEqual(cleaned, want) {
+		t.Fatalf("StripEnvKey = %v, want %v", cleaned, want)
+	}
+
+	if normalizeSidebarPercent(0) != DefaultSidebarPercent {
+		t.Fatalf("expected default percent")
+	}
+	if normalizeSidebarPercent(5) != minSidebarPercent {
+		t.Fatalf("expected clamped min percent")
+	}
+	if normalizeSidebarPercent(90) != maxSidebarPercent {
+		t.Fatalf("expected clamped max percent")
+	}
+}

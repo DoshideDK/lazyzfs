@@ -21,6 +21,22 @@ lz() {
   return $rc
 }
 
+# Time Machine mode (Timeline sidebar + embedded Yazi) that cds into the final directory on exit.
+ztm() {
+  local tmp target rc
+  tmp="$(mktemp -t lazyzfs-tm-cwd.XXXXXX)" || return 1
+  command lazyzfs --cwd-file "$tmp" tm "$@"
+  rc=$?
+  if [[ -s "$tmp" ]]; then
+    target="$(<"$tmp")"
+    if [[ -n "$target" && -d "$target" ]]; then
+      builtin cd -- "$target" || rc=$?
+    fi
+  fi
+  rm -f -- "$tmp"
+  return $rc
+}
+
 # Jump to <mountpoint>/.zfs/snapshot (or print with -p).
 zsnap() {
   local print_only=0
