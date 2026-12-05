@@ -1,0 +1,17 @@
+# Binaries
+/bin/
+/ztui
+*.exe
+
+# Test & coverage
+*.test
+*.out
+coverage.html
+
+# Local demo/sandbox dirs
+/.mock-demo/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
