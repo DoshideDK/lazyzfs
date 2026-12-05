@@ -11,7 +11,7 @@
 
 ## 2. 强约束（所有 Agent 必须遵守）
 
-1. **严禁操作或调试 TrueNAS**：禁止通过 `ssh truenas`、`scp`、`rsync`、`make deploy` 等任何方式连接、操作、部署或调试用户的 TrueNAS 环境。所有开发、测试与编译仅在本地完成，同步与实机验收一律由用户自行执行。
+1. **严禁操作或调试 TrueNAS（仅允许部署二进制）**：允许执行 `make deploy` 将编译产物同步到 TrueNAS，**严禁**通过 `ssh truenas` 或其他方式在 TrueNAS 上执行任何查询、调试、运行程序或操作数据的行为。所有测试仅在本地完成，实机验收一律由用户自行执行。
 2. **严禁越界修改文件**：每个 subagent 只能创建/修改任务书明确分配给自己的文件，**禁止修改 `go.mod`、`go.sum`、`internal/core/types.go`、`internal/config/*`、`internal/backend/backend.go` 及其他 subagent 的文件**。
 2. **快捷键零硬编码**：TUI 代码禁止直接写死 `case "r":`、`case "y":` 来分发业务动作。必须通过 `cfg.Keymap.Resolve(seq, scopes...)` 映射为 `config.ActionID`；Help Bar 与 `?` 帮助窗必须通过 `cfg.Keymap.HelpItems(...)` 动态渲染。
 3. **跨环境可测性**：当前开发机无 ZFS 环境，所有测试必须基于 `backend.MockBackend` 或纯内存 fixture，确保 `go test -race ./...` 在无 ZFS 的 Linux 机器上 100% 通过。
