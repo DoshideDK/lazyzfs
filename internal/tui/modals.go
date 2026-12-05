@@ -122,11 +122,27 @@ const (
 const (
 	restoreFocusMode = iota
 	restoreFocusAutoSnap
+	restoreFocusUseSudo
 	restoreFocusDryRun
 	restoreFocusExecute
 	restoreFocusCancel
 	restoreFocusCount
 )
+
+type pendingSudoCmd struct {
+	args        []string
+	description string
+	action      string
+	snapName    string
+}
+
+func isPermissionDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "permission denied") || strings.Contains(msg, "not permitted")
+}
 
 type restoreModalState struct {
 	opts          core.RestoreOptions
@@ -142,19 +158,21 @@ type restoreModalState struct {
 }
 
 type commitModalState struct {
-	input      textInput
-	dataset    string
-	submitting bool
-	err        error
+	input       textInput
+	dataset     string
+	submitting  bool
+	err         error
+	pendingSudo *pendingSudoCmd
 }
 
 type dropModalState struct {
-	dataset    string
-	snapName   string
-	snapLabel  string
-	focusIdx   int // 0 = Cancel (safe default), 1 = Confirm Destroy
-	submitting bool
-	err        error
+	dataset     string
+	snapName    string
+	snapLabel   string
+	focusIdx    int // 0 = Cancel (safe default), 1 = Confirm Destroy
+	submitting  bool
+	err         error
+	pendingSudo *pendingSudoCmd
 }
 
 type helpModalState struct {
@@ -308,6 +326,11 @@ func (a *App) updateCommitModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if a.commitModal.submitting {
 		return a, nil
 	}
+	if a.commitModal.pendingSudo != nil && msg.String() == "s" {
+		pending := a.commitModal.pendingSudo
+		a.closeModal()
+		return a, execSudoZFSCmd(pending)
+	}
 	switch msg.Type {
 	case tea.KeyEsc, tea.KeyCtrlC:
 		a.closeModal()
@@ -316,10 +339,12 @@ func (a *App) updateCommitModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		sanitized := sanitizeSnapshotName(a.commitModal.input.Value())
 		if sanitized == "" {
 			a.commitModal.err = fmt.Errorf("snapshot name cannot be empty")
+			a.commitModal.pendingSudo = nil
 			return a, nil
 		}
 		a.commitModal.submitting = true
 		a.commitModal.err = nil
+		a.commitModal.pendingSudo = nil
 		dataset := a.commitModal.dataset
 		engine := a.engine
 		return a, func() tea.Msg {
@@ -327,6 +352,7 @@ func (a *App) updateCommitModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return commitResultMsg{snapName: sanitized, err: err}
 		}
 	}
+	a.commitModal.pendingSudo = nil
 	var cmd tea.Cmd
 	a.commitModal.input, cmd = a.commitModal.input.Update(msg)
 	return a, cmd
@@ -337,6 +363,11 @@ func (a *App) updateDropModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	key := msg.String()
+	if a.dropModal.pendingSudo != nil && key == "s" {
+		pending := a.dropModal.pendingSudo
+		a.closeModal()
+		return a, execSudoZFSCmd(pending)
+	}
 	act, state := a.cfg.Keymap.Resolve(key, config.ScopeNav, config.ScopeGlobal)
 	if state == config.MatchExact {
 		switch act {
@@ -358,6 +389,7 @@ func (a *App) updateDropModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		a.dropModal.submitting = true
 		a.dropModal.err = nil
+		a.dropModal.pendingSudo = nil
 		dataset := a.dropModal.dataset
 		snapName := a.dropModal.snapName
 		engine := a.engine
@@ -374,6 +406,12 @@ func (a *App) updateRestoreModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	key := msg.String()
+	if key == "u" {
+		a.restoreModal.opts.UseSudo = !a.restoreModal.opts.UseSudo
+		a.restoreModal.dryRunOutput = ""
+		a.restoreModal.dryRunErr = nil
+		return a, nil
+	}
 	act, state := a.cfg.Keymap.Resolve(key, config.ScopeNav, config.ScopeGlobal)
 	if state == config.MatchExact {
 		switch act {
@@ -403,6 +441,11 @@ func (a *App) updateRestoreModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case restoreFocusAutoSnap:
 			a.restoreModal.opts.AutoSnapshotBefore = !a.restoreModal.opts.AutoSnapshotBefore
 			return a, nil
+		case restoreFocusUseSudo:
+			a.restoreModal.opts.UseSudo = !a.restoreModal.opts.UseSudo
+			a.restoreModal.dryRunOutput = ""
+			a.restoreModal.dryRunErr = nil
+			return a, nil
 		case restoreFocusDryRun:
 			a.restoreModal.dryRunLoading = true
 			a.restoreModal.dryRunErr = nil
@@ -419,6 +462,21 @@ func (a *App) updateRestoreModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			opts := a.restoreModal.opts
 			opts.DryRun = false
 			engine := a.engine
+			if opts.UseSudo {
+				if opts.AutoSnapshotBefore && opts.Dataset != "" {
+					prefix := opts.SnapshotPrefix
+					if prefix == "" {
+						prefix = "pre-restore_"
+					}
+					snapName := prefix + time.Now().UTC().Format("20060102_150405")
+					return a, func() tea.Msg {
+						err := engine.CreateSnapshot(opts.Dataset, snapName)
+						return restorePreSnapMsg{opts: opts, snapName: snapName, err: err}
+					}
+				}
+				a.closeModal()
+				return a, execRestoreCmd(engine, opts, "")
+			}
 			return a, func() tea.Msg {
 				res, err := engine.ExecuteRestore(context.Background(), opts)
 				return restoreExecMsg{res: res, err: err}
@@ -502,9 +560,19 @@ func (a *App) renderCommitModal() string {
 	if a.commitModal.err != nil {
 		lines = append(lines, statusErrorStyle.Render(a.commitModal.err.Error()))
 	}
+	if a.commitModal.pendingSudo != nil {
+		lines = append(lines, "")
+		lines = append(lines, badgeModifiedStyle.Render("Permission denied — press [s] to retry via sudo:"))
+		lines = append(lines, dimStyle.Render("  "+a.commitModal.pendingSudo.description))
+		lines = append(lines, dimStyle.Render(fmt.Sprintf("Hint: sudo zfs allow $USER snapshot %s", a.commitModal.dataset)))
+	}
 	lines = append(lines, "")
-	lines = append(lines, dimStyle.Render("Enter: Create   Esc: Cancel"))
-	return modalBoxStyle.Width(54).Render(strings.Join(lines, "\n"))
+	if a.commitModal.pendingSudo != nil {
+		lines = append(lines, dimStyle.Render("s: Retry with sudo   Enter: Retry   Esc: Cancel"))
+	} else {
+		lines = append(lines, dimStyle.Render("Enter: Create   Esc: Cancel"))
+	}
+	return modalBoxStyle.Width(60).Render(strings.Join(lines, "\n"))
 }
 
 func (a *App) renderDropModal() string {
@@ -533,9 +601,19 @@ func (a *App) renderDropModal() string {
 	if a.dropModal.err != nil {
 		lines = append(lines, statusErrorStyle.Render(a.dropModal.err.Error()))
 	}
+	if a.dropModal.pendingSudo != nil {
+		lines = append(lines, "")
+		lines = append(lines, badgeModifiedStyle.Render("Permission denied — press [s] to retry via sudo:"))
+		lines = append(lines, dimStyle.Render("  "+a.dropModal.pendingSudo.description))
+		lines = append(lines, dimStyle.Render(fmt.Sprintf("Hint: sudo zfs allow $USER destroy %s", a.dropModal.dataset)))
+	}
 	lines = append(lines, "")
-	lines = append(lines, dimStyle.Render("Tab/←/→: Switch   Enter: Confirm   Esc: Cancel"))
-	return modalDangerBoxStyle.Width(56).Render(strings.Join(lines, "\n"))
+	if a.dropModal.pendingSudo != nil {
+		lines = append(lines, dimStyle.Render("s: Retry with sudo   Tab/←/→: Switch   Enter: Confirm   Esc: Cancel"))
+	} else {
+		lines = append(lines, dimStyle.Render("Tab/←/→: Switch   Enter: Confirm   Esc: Cancel"))
+	}
+	return modalDangerBoxStyle.Width(62).Render(strings.Join(lines, "\n"))
 }
 
 func (a *App) renderRestoreModal() string {
@@ -568,6 +646,17 @@ func (a *App) renderRestoreModal() string {
 		lines = append(lines, modalFocusRowStyle.Render("> "+autoRow))
 	} else {
 		lines = append(lines, modalRowStyle.Render("  "+autoRow))
+	}
+
+	sudoVal := "[ ] Off"
+	if rm.opts.UseSudo {
+		sudoVal = badgeModifiedStyle.Render("[x] On (interactive sudo TTY)")
+	}
+	sudoRow := fmt.Sprintf("Use sudo [u]:          %s", sudoVal)
+	if rm.focusIdx == restoreFocusUseSudo {
+		lines = append(lines, modalFocusRowStyle.Render("> "+sudoRow))
+	} else {
+		lines = append(lines, modalRowStyle.Render("  "+sudoRow))
 	}
 
 	lines = append(lines, "")
@@ -610,6 +699,9 @@ func (a *App) renderRestoreModal() string {
 		lines = append(lines, "", statusInfoStyle.Render("Executing restore..."))
 	} else if rm.execErr != nil {
 		lines = append(lines, "", statusErrorStyle.Render("Restore error: "+rm.execErr.Error()))
+		if isPermissionDenied(rm.execErr) && !rm.opts.UseSudo {
+			lines = append(lines, badgeModifiedStyle.Render("Permission denied — press [u] to enable sudo and retry."))
+		}
 	} else if rm.result != nil {
 		msg := "Restore completed."
 		if rm.result.PreRestoreSnap != "" {
@@ -618,7 +710,7 @@ func (a *App) renderRestoreModal() string {
 		lines = append(lines, "", statusInfoStyle.Render(msg))
 	}
 
-	lines = append(lines, "", dimStyle.Render("↑/↓/Tab: Navigate   Space/Enter: Toggle/Run   Esc: Close"))
+	lines = append(lines, "", dimStyle.Render("↑/↓/Tab: Navigate   Space/Enter: Toggle/Run   u: Toggle sudo   Esc: Close"))
 	boxStyle := modalBoxStyle
 	if rm.opts.Mode == core.RestoreHard {
 		boxStyle = modalDangerBoxStyle

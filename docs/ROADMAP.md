@@ -53,15 +53,15 @@
 - [x] `Base` 切换（`对比 Live` ↔ `对比上一版`）
 - [x] `Commit` 弹窗（自定义快照名、非法字符清洗、重名提示）与 `Drop` 二次确认弹窗
 - [x] 快照面板 `[space]` 固定 Base 快照，支持任意两快照 `A ↔ B` 对比
-- [x] 文件面板 `/` 实时搜索过滤（完整目录树切换留待 M4 增强）
+- [x] 文件面板 `[t]` 切换“仅变更列表”与“完整目录树”、`/` 实时搜索过滤
 - [x] **验收标准**：全链路状态机测试 + 无 ZFS 沙盒手工回归通过
 
 ---
 
-## Milestone 4：打磨与实机 ZFS 适配
-**目标**：完善边界场景与分发体验。
+## Milestone 4：打磨、完整 CLI 移植与 Zsh 集成 ✅
+**目标**：完善边界场景、权限接力、Shell 集成与全套 `zfs.zsh` CLI 替代。
 
-- [ ] 权限不足友好提示（引导 `zfs allow` 或切换降级模式）
-- [ ] 恢复需要 root 权限时的 `sudo rsync` 终端接力模式
-- [ ] 实机 ZFS 冒烟测试清单验证（嵌套数据集、中文/空格路径、`zfs diff` 权限与性能）
-- [ ] 提供 Shell Wrapper 集成说明（支持退出 TUI 时自动 `cd` 到选中的快照目录，类似 `yazi`）
+- [x] Files 面板 `[t]` 完整快照目录树浏览（进入子目录/`..`/支持直接看历史、恢复与 yazi 打开）
+- [x] 权限不足友好提示（引导 `zfs allow`）与 Commit/Drop/Restore 的交互式 `sudo` 终端接力
+- [x] Shell Wrapper 集成（`--cwd-file` + `ztui init zsh` 生成 `zt`/`zsnap`/`zwd`/`zl`/`zr`/`zcommit`/`zdrop`/`zlog`/`zdiff` 及全套 zsh 补全）
+- [x] 完整 CLI 子命令移植（`internal/cli` 覆盖 `log`/`history`/`diff`/`restore`/`commit`/`drop`/`path`/`complete-snaps`/`init zsh`）

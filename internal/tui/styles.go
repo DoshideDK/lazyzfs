@@ -92,6 +92,10 @@ var (
 				Bold(true).
 				Foreground(colorPurple)
 
+	treeDirStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(colorAccent)
+
 	helpKeyStyle = lipgloss.NewStyle().
 			Bold(true).
 			Foreground(colorAccent)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -70,6 +72,13 @@ type chordTimeoutMsg struct {
 	id int
 }
 
+type treeEntry struct {
+	Name     string
+	RelPath  string
+	IsDir    bool
+	IsParent bool
+}
+
 // App is the top-level Bubble Tea model for zfs-tui.
 type App struct {
 	engine core.Engine
@@ -105,6 +114,12 @@ type App struct {
 	usedFallback bool
 	fileCursor   int
 	fileTreeMode bool
+	treeRelPath  string
+	treeEntries  []treeEntry
+	treeErr      error
+
+	// Shell cd wrapper output file.
+	cwdFile string
 
 	// Preview state.
 	previewVP         viewport.Model
@@ -180,6 +195,7 @@ func NewApp(engine core.Engine, cfg *config.Config, tc core.TargetContext) *App 
 		view:              initialView,
 		focus:             paneSnapshots,
 		searchInput:       si,
+		treeRelPath:       normalizeRelPath(tc.RelPath),
 		previewVP:         vp,
 		previewMode:       core.DiffModeUnified,
 		historyRelPath:    historyRelPath,
@@ -187,16 +203,28 @@ func NewApp(engine core.Engine, cfg *config.Config, tc core.TargetContext) *App 
 	}
 }
 
+// SetCWDFile configures a file path where the active snapshot directory is written on clean quit.
+func (a *App) SetCWDFile(path string) {
+	a.cwdFile = path
+}
+
 // Run launches the Bubble Tea program with alt-screen and optional mouse support.
 func Run(engine core.Engine, cfg *config.Config, tc core.TargetContext) error {
+	return RunWithOptions(engine, cfg, tc, "")
+}
+
+// RunWithOptions launches the Bubble Tea program with optional CWDFile output on clean quit.
+func RunWithOptions(engine core.Engine, cfg *config.Config, tc core.TargetContext, cwdFile string) error {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
+	app := NewApp(engine, cfg, tc)
+	app.SetCWDFile(cwdFile)
 	opts := []tea.ProgramOption{tea.WithAltScreen()}
 	if cfg.UI.Mouse {
 		opts = append(opts, tea.WithMouseCellMotion())
 	}
-	prog := tea.NewProgram(NewApp(engine, cfg, tc), opts...)
+	prog := tea.NewProgram(app, opts...)
 	_, err := prog.Run()
 	return err
 }
@@ -284,7 +312,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.statusErr = ""
 		a.diffEntries = msg.entries
 		a.usedFallback = msg.usedFallback
-		a.fileCursor = 0
+		if a.fileTreeMode {
+			a.reloadTreeEntries()
+		} else {
+			a.fileCursor = 0
+		}
 		return a, a.loadPreviewForCurrentSelection()
 
 	case previewLoadedMsg:
@@ -359,10 +391,52 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, a.refreshCurrentViewCmd()
 
+	case restorePreSnapMsg:
+		if msg.err != nil {
+			if isPermissionDenied(msg.err) {
+				return a, execSudoPreSnapCmd(msg.opts, msg.snapName)
+			}
+			a.restoreModal.executing = false
+			a.restoreModal.execErr = fmt.Errorf("create pre-restore snapshot: %w", msg.err)
+			return a, nil
+		}
+		a.closeModal()
+		return a, execRestoreCmd(a.engine, msg.opts, msg.snapName)
+
+	case restoreSudoPreSnapMsg:
+		if msg.err != nil {
+			a.restoreModal.executing = false
+			a.restoreModal.execErr = fmt.Errorf("sudo pre-restore snapshot: %w", msg.err)
+			return a, nil
+		}
+		a.closeModal()
+		return a, execRestoreCmd(a.engine, msg.opts, msg.snapName)
+
+	case sudoRestoreFinishedMsg:
+		if msg.err != nil {
+			a.statusErr = fmt.Sprintf("sudo restore failed: %v", msg.err)
+		} else if msg.preSnap != "" {
+			a.statusMsg = fmt.Sprintf("Restore completed via sudo (safety snap: %s)", msg.preSnap)
+		} else {
+			a.statusMsg = "Restore completed via sudo"
+		}
+		return a, a.refreshCurrentViewCmd()
+
 	case commitResultMsg:
 		a.commitModal.submitting = false
 		if msg.err != nil {
 			a.commitModal.err = msg.err
+			if isPermissionDenied(msg.err) {
+				full := a.commitModal.dataset + "@" + msg.snapName
+				a.commitModal.pendingSudo = &pendingSudoCmd{
+					args:        []string{"sudo", "zfs", "snapshot", full},
+					description: "sudo zfs snapshot " + full,
+					action:      "commit",
+					snapName:    msg.snapName,
+				}
+			} else {
+				a.commitModal.pendingSudo = nil
+			}
 			return a, nil
 		}
 		a.closeModal()
@@ -373,6 +447,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.dropModal.submitting = false
 		if msg.err != nil {
 			a.dropModal.err = msg.err
+			if isPermissionDenied(msg.err) {
+				full := a.dropModal.dataset + "@" + msg.snapName
+				a.dropModal.pendingSudo = &pendingSudoCmd{
+					args:        []string{"sudo", "zfs", "destroy", full},
+					description: "sudo zfs destroy " + full,
+					action:      "drop",
+					snapName:    msg.snapName,
+				}
+			} else {
+				a.dropModal.pendingSudo = nil
+			}
 			return a, nil
 		}
 		if a.pinnedBaseSnap == msg.snapName {
@@ -381,6 +466,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.closeModal()
 		a.statusMsg = fmt.Sprintf("Destroyed snapshot %s@%s", a.tc.Dataset, msg.snapName)
+		return a, a.refreshCurrentViewCmd()
+
+	case sudoZFSFinishedMsg:
+		if msg.err != nil {
+			a.statusErr = fmt.Sprintf("%s failed: %v", msg.description, msg.err)
+		} else {
+			if msg.action == "drop" && a.pinnedBaseSnap == msg.snapName {
+				a.pinnedBaseSnap = ""
+				a.pinnedBaseLabel = ""
+			}
+			a.statusMsg = fmt.Sprintf("Completed: %s", msg.description)
+		}
 		return a, a.refreshCurrentViewCmd()
 
 	case execFinishedMsg:
@@ -526,6 +623,7 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 	switch act {
 	// Global actions.
 	case config.ActionQuit:
+		a.writeCWDFile()
 		a.cancelAll()
 		return a, tea.Quit
 
@@ -688,13 +786,13 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 
 	// Files pane actions (also partially shared with History view).
 	case config.ActionFileHistory:
-		if entry, ok := a.selectedDiffEntry(); ok {
+		if relPath, _, ok := a.selectedFileTarget(); ok {
 			a.view = viewHistory
 			a.focus = paneSnapshots
 			a.histFilter = ""
-			a.historyRelPath = entry.RelPath
+			a.historyRelPath = relPath
 			a.resizeViewport()
-			return a, a.loadHistoryCmd(entry.RelPath)
+			return a, a.loadHistoryCmd(relPath)
 		}
 		return a, nil
 
@@ -714,17 +812,17 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if snap, ok := a.selectedSnapshot(); ok {
-			if entry, ok2 := a.selectedDiffEntry(); ok2 {
-				snapFile := a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
-				liveFile := a.entryLivePath(entry.RelPath)
+			if relPath, isDir, ok2 := a.selectedFileTarget(); ok2 {
+				snapFile := a.entrySnapPath(snap.Snapshot.Name, relPath)
+				liveFile := a.entryLivePath(relPath)
 				opts := core.RestoreOptions{
 					Dataset:  a.tc.Dataset,
 					SnapName: snap.Snapshot.Name,
 					SnapPath: snapFile,
 					LivePath: liveFile,
-					IsDir:    false,
+					IsDir:    isDir,
 				}
-				a.openRestoreModal(opts, entry.RelPath, fmt.Sprintf("%s (%s)", snap.Label, snap.Snapshot.Name))
+				a.openRestoreModal(opts, relPath, fmt.Sprintf("%s (%s)", snap.Label, snap.Snapshot.Name))
 			}
 		}
 		return a, nil
@@ -738,9 +836,9 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if snap, ok := a.selectedSnapshot(); ok {
-			if entry, ok2 := a.selectedDiffEntry(); ok2 {
-				snapFile := a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
-				liveFile := a.entryLivePath(entry.RelPath)
+			if relPath, _, ok2 := a.selectedFileTarget(); ok2 {
+				snapFile := a.entrySnapPath(snap.Snapshot.Name, relPath)
+				liveFile := a.entryLivePath(relPath)
 				return a, execDifftoolCmd(a.cfg, snapFile, liveFile)
 			}
 		}
@@ -754,8 +852,8 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if snap, ok := a.selectedSnapshot(); ok {
-			if entry, ok2 := a.selectedDiffEntry(); ok2 {
-				snapFile := a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
+			if relPath, _, ok2 := a.selectedFileTarget(); ok2 {
+				snapFile := a.entrySnapPath(snap.Snapshot.Name, relPath)
 				return a, execExplorerCmd(a.cfg, snapFile)
 			}
 		}
@@ -763,9 +861,26 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 
 	case config.ActionFileToggleTree:
 		a.fileTreeMode = !a.fileTreeMode
-		return a, nil
+		a.fileCursor = 0
+		a.fileFilter = ""
+		if a.fileTreeMode {
+			if a.treeRelPath == "" && normalizeRelPath(a.tc.RelPath) != "" {
+				a.treeRelPath = normalizeRelPath(a.tc.RelPath)
+			}
+			a.reloadTreeEntries()
+		}
+		return a, a.loadPreviewForCurrentSelection()
 
 	case config.ActionFileEnter:
+		if a.fileTreeMode {
+			if entry, ok := a.selectedTreeEntry(); ok && entry.IsDir {
+				a.treeRelPath = entry.RelPath
+				a.fileCursor = 0
+				a.fileFilter = ""
+				a.reloadTreeEntries()
+				return a, a.loadPreviewForCurrentSelection()
+			}
+		}
 		a.focus = panePreview
 		return a, nil
 
@@ -835,11 +950,11 @@ func (a *App) moveCursor(delta int) tea.Cmd {
 			return a.loadDiffForSelectedSnap()
 		}
 	case paneFiles:
-		files := a.visibleDiffEntries()
-		if len(files) == 0 {
+		n := a.visibleFileCount()
+		if n == 0 {
 			return nil
 		}
-		next := clampInt(a.fileCursor+delta, 0, len(files)-1)
+		next := clampInt(a.fileCursor+delta, 0, n-1)
 		if next != a.fileCursor {
 			a.fileCursor = next
 			return a.loadPreviewForCurrentSelection()
@@ -887,13 +1002,13 @@ func (a *App) jumpCursor(top bool) tea.Cmd {
 			return a.loadDiffForSelectedSnap()
 		}
 	case paneFiles:
-		files := a.visibleDiffEntries()
-		if len(files) == 0 {
+		n := a.visibleFileCount()
+		if n == 0 {
 			return nil
 		}
 		target := 0
 		if !top {
-			target = len(files) - 1
+			target = n - 1
 		}
 		if target != a.fileCursor {
 			a.fileCursor = target
@@ -996,8 +1111,13 @@ func (a *App) loadDiffForSelectedSnap() tea.Cmd {
 	snap, ok := a.selectedSnapshot()
 	if !ok {
 		a.diffEntries = nil
+		a.treeEntries = nil
+		a.treeErr = nil
 		a.previewVP.SetContent(dimStyle.Render("No snapshot selected."))
 		return nil
+	}
+	if a.fileTreeMode {
+		a.reloadTreeEntries()
 	}
 	if a.diffCancel != nil {
 		a.diffCancel()
@@ -1074,16 +1194,42 @@ func (a *App) loadPreviewForCurrentSelection() tea.Cmd {
 			a.previewVP.SetContent(dimStyle.Render("No snapshot selected."))
 			return nil
 		}
-		entry, ok2 := a.selectedDiffEntry()
-		if !ok2 {
-			a.previewVP.SetContent(dimStyle.Render("No changed files for this snapshot."))
-			return nil
-		}
-		snapPath = a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
-		if a.pinnedBaseSnap != "" {
-			targetPath = a.entrySnapPath(a.pinnedBaseSnap, entry.RelPath)
+		if a.fileTreeMode {
+			entry, ok2 := a.selectedTreeEntry()
+			if !ok2 {
+				if a.treeErr != nil {
+					a.previewVP.SetContent(statusErrorStyle.Render(fmt.Sprintf("Directory error: %v", a.treeErr)))
+				} else {
+					a.previewVP.SetContent(dimStyle.Render("Empty directory in snapshot."))
+				}
+				return nil
+			}
+			if entry.IsDir {
+				if entry.IsParent {
+					a.previewVP.SetContent(dimStyle.Render("Parent directory (..) — press Enter to go up."))
+				} else {
+					a.previewVP.SetContent(dimStyle.Render(fmt.Sprintf("Directory: %s/ — press Enter to open.", entry.Name)))
+				}
+				return nil
+			}
+			snapPath = a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
+			if a.pinnedBaseSnap != "" {
+				targetPath = a.entrySnapPath(a.pinnedBaseSnap, entry.RelPath)
+			} else {
+				targetPath = a.entryLivePath(entry.RelPath)
+			}
 		} else {
-			targetPath = a.entryLivePath(entry.RelPath)
+			entry, ok2 := a.selectedDiffEntry()
+			if !ok2 {
+				a.previewVP.SetContent(dimStyle.Render("No changed files for this snapshot."))
+				return nil
+			}
+			snapPath = a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
+			if a.pinnedBaseSnap != "" {
+				targetPath = a.entrySnapPath(a.pinnedBaseSnap, entry.RelPath)
+			} else {
+				targetPath = a.entryLivePath(entry.RelPath)
+			}
 		}
 	}
 
@@ -1152,11 +1298,6 @@ func (a *App) visibleDiffEntries() []backend.DiffEntry {
 		}
 		out = append(out, e)
 	}
-	if a.fileTreeMode {
-		sort.SliceStable(out, func(i, j int) bool {
-			return out[i].RelPath < out[j].RelPath
-		})
-	}
 	return out
 }
 
@@ -1169,13 +1310,168 @@ func (a *App) selectedDiffEntry() (backend.DiffEntry, bool) {
 	return entries[idx], true
 }
 
+func normalizeRelPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" || trimmed == "/" || trimmed == "." {
+		return ""
+	}
+	cleaned := path.Clean("/" + strings.TrimPrefix(trimmed, "/"))
+	if cleaned == "/" || cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+func (a *App) reloadTreeEntries() {
+	snap, ok := a.selectedSnapshot()
+	if !ok {
+		a.treeEntries = nil
+		a.treeErr = nil
+		return
+	}
+
+	curRel := normalizeRelPath(a.treeRelPath)
+	a.treeRelPath = curRel
+	baseRel := normalizeRelPath(a.tc.RelPath)
+
+	var entries []treeEntry
+	if curRel != baseRel && curRel != "" {
+		parentRel := path.Dir(curRel)
+		if parentRel == "/" || parentRel == "." {
+			parentRel = ""
+		}
+		entries = append(entries, treeEntry{
+			Name:     "..",
+			RelPath:  parentRel,
+			IsDir:    true,
+			IsParent: true,
+		})
+	}
+
+	dirPath := a.entrySnapPath(snap.Snapshot.Name, curRel)
+	dirEntries, err := os.ReadDir(dirPath)
+	if err != nil {
+		a.treeEntries = entries
+		a.treeErr = err
+		a.clampFileCursor()
+		return
+	}
+	a.treeErr = nil
+
+	var dirs, files []treeEntry
+	for _, d := range dirEntries {
+		name := d.Name()
+		childRel := "/" + name
+		if curRel != "" {
+			childRel = curRel + "/" + name
+		}
+		te := treeEntry{
+			Name:    name,
+			RelPath: childRel,
+			IsDir:   d.IsDir(),
+		}
+		if d.IsDir() {
+			dirs = append(dirs, te)
+		} else {
+			files = append(files, te)
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+
+	entries = append(entries, dirs...)
+	entries = append(entries, files...)
+	a.treeEntries = entries
+	a.clampFileCursor()
+}
+
+func (a *App) visibleTreeEntries() []treeEntry {
+	filter := strings.ToLower(strings.TrimSpace(a.fileFilter))
+	if filter == "" {
+		return a.treeEntries
+	}
+	out := make([]treeEntry, 0, len(a.treeEntries))
+	for _, e := range a.treeEntries {
+		if e.IsParent || strings.Contains(strings.ToLower(e.Name), filter) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (a *App) selectedTreeEntry() (treeEntry, bool) {
+	entries := a.visibleTreeEntries()
+	if len(entries) == 0 {
+		return treeEntry{}, false
+	}
+	idx := clampInt(a.fileCursor, 0, len(entries)-1)
+	return entries[idx], true
+}
+
+func (a *App) visibleFileCount() int {
+	if a.fileTreeMode {
+		return len(a.visibleTreeEntries())
+	}
+	return len(a.visibleDiffEntries())
+}
+
+func (a *App) selectedFileTarget() (string, bool, bool) {
+	if a.fileTreeMode {
+		entry, ok := a.selectedTreeEntry()
+		if !ok || entry.IsParent {
+			return "", false, false
+		}
+		return entry.RelPath, entry.IsDir, true
+	}
+	entry, ok := a.selectedDiffEntry()
+	if !ok {
+		return "", false, false
+	}
+	return entry.RelPath, false, true
+}
+
 func (a *App) clampFileCursor() {
-	n := len(a.visibleDiffEntries())
+	n := a.visibleFileCount()
 	if n == 0 {
 		a.fileCursor = 0
 		return
 	}
 	a.fileCursor = clampInt(a.fileCursor, 0, n-1)
+}
+
+func (a *App) activeSnapshotDir() string {
+	if a.view == viewHistory {
+		if ver, ok := a.selectedHistoryVersion(); ok {
+			if ver.IsDir {
+				return ver.SnapRef.SnapPath
+			}
+			return filepath.Dir(ver.SnapRef.SnapPath)
+		}
+	}
+	if snap, ok := a.selectedSnapshot(); ok {
+		relDir := normalizeRelPath(a.tc.RelPath)
+		if a.fileTreeMode {
+			relDir = normalizeRelPath(a.treeRelPath)
+		} else if !a.tc.IsDir && relDir != "" {
+			relDir = normalizeRelPath(path.Dir(relDir))
+		}
+		return a.entrySnapPath(snap.Snapshot.Name, relDir)
+	}
+	if a.tc.IsDir || a.tc.LivePath == "" {
+		return a.tc.LivePath
+	}
+	return filepath.Dir(a.tc.LivePath)
+}
+
+func (a *App) writeCWDFile() {
+	if a.cwdFile == "" {
+		return
+	}
+	target := strings.TrimSpace(a.activeSnapshotDir())
+	if target == "" {
+		return
+	}
+	_ = os.WriteFile(a.cwdFile, []byte(target), 0o600)
 }
 
 func (a *App) visibleHistoryVersions() []core.FileVersion {
@@ -1401,10 +1697,17 @@ func (a *App) renderFilesPane(width, height int) string {
 	innerW := maxInt(width-2, 10)
 	innerH := maxInt(height-2, 2)
 
-	entries := a.visibleDiffEntries()
-	titleText := fmt.Sprintf("2 Changed Files (%d)", len(entries))
+	var titleText string
 	if a.fileTreeMode {
-		titleText += " [tree]"
+		entries := a.visibleTreeEntries()
+		treeDisp := a.treeRelPath
+		if treeDisp == "" {
+			treeDisp = "/"
+		}
+		titleText = fmt.Sprintf("2 Files [Tree: %s] (%d)", treeDisp, len(entries))
+	} else {
+		entries := a.visibleDiffEntries()
+		titleText = fmt.Sprintf("2 Files [Changed] (%d)", len(entries))
 	}
 	if a.fileFilter != "" {
 		titleText += fmt.Sprintf(" /%s", a.fileFilter)
@@ -1419,26 +1722,58 @@ func (a *App) renderFilesPane(width, height int) string {
 
 	listH := maxInt(innerH-1, 1)
 	lines := []string{truncateText(title, innerW)}
-	if len(entries) == 0 {
-		lines = append(lines, dimStyle.Render("  (no changes)"))
-	} else {
-		start, end := visibleWindow(a.fileCursor, len(entries), listH)
-		for i := start; i < end; i++ {
-			e := entries[i]
-			badge := diffKindBadge(e.Kind)
-			displayPath := e.RelPath
-			if a.fileTreeMode {
-				depth := strings.Count(strings.TrimPrefix(e.RelPath, "/"), "/")
-				displayPath = strings.Repeat("  ", depth) + filepath.Base(e.RelPath)
-			}
-			if e.Kind == backend.DiffRenamed && e.OldPath != "" {
-				displayPath = fmt.Sprintf("%s -> %s", e.OldPath, e.RelPath)
-			}
-			rowText := fmt.Sprintf("%s %s", badge, truncateText(displayPath, maxInt(innerW-3, 4)))
-			if i == a.fileCursor {
-				lines = append(lines, selectedRowStyle.Width(innerW).Render(rowText))
+
+	if a.fileTreeMode {
+		entries := a.visibleTreeEntries()
+		if len(entries) == 0 {
+			if a.treeErr != nil {
+				lines = append(lines, statusErrorStyle.Render(truncateText(a.treeErr.Error(), innerW)))
 			} else {
-				lines = append(lines, normalRowStyle.Render(rowText))
+				lines = append(lines, dimStyle.Render("  (empty directory)"))
+			}
+		} else {
+			start, end := visibleWindow(a.fileCursor, len(entries), listH)
+			for i := start; i < end; i++ {
+				e := entries[i]
+				label := e.Name
+				if e.IsDir && !e.IsParent {
+					label += "/"
+				}
+				trunc := truncateText(label, maxInt(innerW-3, 4))
+				var rowText string
+				if e.IsParent {
+					rowText = fmt.Sprintf("%s %s", dimStyle.Render("↑"), dimStyle.Render(trunc))
+				} else if e.IsDir {
+					rowText = fmt.Sprintf("%s %s", treeDirStyle.Render("d"), treeDirStyle.Render(trunc))
+				} else {
+					rowText = fmt.Sprintf("  %s", trunc)
+				}
+				if i == a.fileCursor {
+					lines = append(lines, selectedRowStyle.Width(innerW).Render(rowText))
+				} else {
+					lines = append(lines, normalRowStyle.Render(rowText))
+				}
+			}
+		}
+	} else {
+		entries := a.visibleDiffEntries()
+		if len(entries) == 0 {
+			lines = append(lines, dimStyle.Render("  (no changes)"))
+		} else {
+			start, end := visibleWindow(a.fileCursor, len(entries), listH)
+			for i := start; i < end; i++ {
+				e := entries[i]
+				badge := diffKindBadge(e.Kind)
+				displayPath := e.RelPath
+				if e.Kind == backend.DiffRenamed && e.OldPath != "" {
+					displayPath = fmt.Sprintf("%s -> %s", e.OldPath, e.RelPath)
+				}
+				rowText := fmt.Sprintf("%s %s", badge, truncateText(displayPath, maxInt(innerW-3, 4)))
+				if i == a.fileCursor {
+					lines = append(lines, selectedRowStyle.Width(innerW).Render(rowText))
+				} else {
+					lines = append(lines, normalRowStyle.Render(rowText))
+				}
 			}
 		}
 	}

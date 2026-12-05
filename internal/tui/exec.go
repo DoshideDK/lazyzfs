@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/dk/zfs-tui/internal/config"
+	"github.com/dk/zfs-tui/internal/core"
 )
 
 // TemplateData provides variables available to external tool command templates.
@@ -88,5 +89,68 @@ func execShellCmd(targetDir string) tea.Cmd {
 	}
 	return tea.ExecProcess(cmd, func(err error) tea.Msg {
 		return execFinishedMsg{tool: shell, err: err}
+	})
+}
+
+type restorePreSnapMsg struct {
+	opts     core.RestoreOptions
+	snapName string
+	err      error
+}
+
+type restoreSudoPreSnapMsg struct {
+	opts     core.RestoreOptions
+	snapName string
+	err      error
+}
+
+type sudoRestoreFinishedMsg struct {
+	preSnap string
+	err     error
+}
+
+type sudoZFSFinishedMsg struct {
+	action      string
+	snapName    string
+	description string
+	err         error
+}
+
+func execRestoreCmd(engine core.Engine, opts core.RestoreOptions, preSnap string) tea.Cmd {
+	args := engine.BuildRestoreCommand(opts)
+	if len(args) == 0 {
+		return func() tea.Msg {
+			return sudoRestoreFinishedMsg{preSnap: preSnap, err: fmt.Errorf("empty restore command")}
+		}
+	}
+	cmd := exec.Command(args[0], args[1:]...)
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		return sudoRestoreFinishedMsg{preSnap: preSnap, err: err}
+	})
+}
+
+func execSudoPreSnapCmd(opts core.RestoreOptions, snapName string) tea.Cmd {
+	full := opts.Dataset + "@" + snapName
+	cmd := exec.Command("sudo", "zfs", "snapshot", full)
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		return restoreSudoPreSnapMsg{opts: opts, snapName: snapName, err: err}
+	})
+}
+
+func execSudoZFSCmd(p *pendingSudoCmd) tea.Cmd {
+	if p == nil || len(p.args) == 0 {
+		return nil
+	}
+	action := p.action
+	snapName := p.snapName
+	desc := p.description
+	cmd := exec.Command(p.args[0], p.args[1:]...)
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		return sudoZFSFinishedMsg{
+			action:      action,
+			snapName:    snapName,
+			description: desc,
+			err:         err,
+		}
 	})
 }

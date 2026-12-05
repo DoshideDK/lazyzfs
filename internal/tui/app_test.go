@@ -3,6 +3,8 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,8 @@ type stubEngine struct {
 	versions       []core.FileVersion
 	createdSnaps   []string
 	destroyedSnaps []string
+	createErr      error
+	destroyErr     error
 	lastDryRunOpts *core.RestoreOptions
 	lastExecOpts   *core.RestoreOptions
 	diffCalls      []string
@@ -150,6 +154,9 @@ func (s *stubEngine) RenderFileDiff(ctx context.Context, snapPath, livePath stri
 func (s *stubEngine) CreateSnapshot(dataset, snapName string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.createErr != nil {
+		return s.createErr
+	}
 	s.createdSnaps = append(s.createdSnaps, dataset+"@"+snapName)
 	return nil
 }
@@ -157,6 +164,9 @@ func (s *stubEngine) CreateSnapshot(dataset, snapName string) error {
 func (s *stubEngine) DestroySnapshot(dataset, snapName string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.destroyErr != nil {
+		return s.destroyErr
+	}
 	s.destroyedSnaps = append(s.destroyedSnaps, dataset+"@"+snapName)
 	return nil
 }
@@ -187,7 +197,7 @@ func (s *stubEngine) ExecuteRestore(ctx context.Context, opts core.RestoreOption
 }
 
 func (s *stubEngine) BuildRestoreCommand(opts core.RestoreOptions) []string {
-	return []string{"rsync", "-a", opts.SnapPath, opts.LivePath}
+	return core.BuildRestoreCommand(opts)
 }
 
 // Helper to execute a tea.Cmd synchronously in tests (handling tea.BatchMsg).
@@ -447,7 +457,8 @@ func TestRestoreModalSoftHardAndDryRun(t *testing.T) {
 		t.Fatalf("expected default RestoreSoft")
 	}
 
-	// Default focus is restoreFocusDryRun (index 2). Move up twice to Mode (index 0).
+	// Default focus is restoreFocusDryRun (index 3). Move up three times to Mode (index 0).
+	sendKey(app, "k")
 	sendKey(app, "k")
 	sendKey(app, "k")
 	if app.restoreModal.focusIdx != restoreFocusMode {
@@ -473,7 +484,8 @@ func TestRestoreModalSoftHardAndDryRun(t *testing.T) {
 		t.Fatalf("expected AutoSnapshotBefore=true after second toggle")
 	}
 
-	// Move down to Dry-Run (index 2) and run it.
+	// Move down past UseSudo (index 2) to Dry-Run (index 3) and run it.
+	sendKey(app, "j")
 	sendKey(app, "j")
 	runCmd(app, sendKey(app, "enter"))
 	if eng.lastDryRunOpts == nil || eng.lastDryRunOpts.Mode != core.RestoreHard || !eng.lastDryRunOpts.DryRun {
@@ -555,5 +567,257 @@ func TestExpandCommandTemplate(t *testing.T) {
 	want := []string{"nvim", "-d", "-R", "/snap/a.go", "/live/a.go"}
 	if strings.Join(args, "|") != strings.Join(want, "|") {
 		t.Fatalf("got %v, want %v", args, want)
+	}
+}
+
+func TestFileTreeModeBrowsing(t *testing.T) {
+	tmp := t.TempDir()
+	snapName := "20261205_120000"
+	snapProjDir := filepath.Join(tmp, ".zfs", "snapshot", snapName, "proj")
+	subDir := filepath.Join(snapProjDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir snap subdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(snapProjDir, "b.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write b.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(snapProjDir, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "nested.txt"), []byte("nested\n"), 0o644); err != nil {
+		t.Fatalf("write nested.txt: %v", err)
+	}
+
+	eng := newStubEngine()
+	eng.snaps = []core.SnapRef{
+		{
+			Snapshot: backend.Snapshot{Name: snapName, Dataset: "tank/home", CreatedAt: time.Now()},
+			Index:    0,
+			Label:    "HEAD",
+			SnapPath: snapProjDir,
+		},
+	}
+	tc := core.TargetContext{
+		Dataset:    "tank/home",
+		Mountpoint: tmp,
+		RelPath:    "/proj",
+		LivePath:   filepath.Join(tmp, "proj"),
+		IsDir:      true,
+	}
+
+	app := NewApp(eng, config.DefaultConfig(), tc)
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	runCmd(app, app.Init())
+
+	// Initially in Changed mode.
+	if app.fileTreeMode {
+		t.Fatalf("expected fileTreeMode=false initially")
+	}
+	if !strings.Contains(app.View(), "Files [Changed]") {
+		t.Errorf("expected Files [Changed] header in initial view")
+	}
+
+	// Focus Files pane and toggle Tree mode ('t').
+	sendKey(app, "2")
+	runCmd(app, sendKey(app, "t"))
+
+	if !app.fileTreeMode {
+		t.Fatalf("expected fileTreeMode=true after 't'")
+	}
+	if !strings.Contains(app.View(), "Files [Tree: /proj]") {
+		t.Errorf("expected Files [Tree: /proj] header, got:\n%s", app.View())
+	}
+
+	// Verify dirs first, then files alphabetically: sub/, a.txt, b.go (no '..' at tc.RelPath).
+	entries := app.visibleTreeEntries()
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 tree entries, got %d: %+v", len(entries), entries)
+	}
+	if !entries[0].IsDir || entries[0].Name != "sub" {
+		t.Fatalf("expected first entry to be dir 'sub', got %+v", entries[0])
+	}
+	if entries[1].IsDir || entries[1].Name != "a.txt" {
+		t.Fatalf("expected second entry to be file 'a.txt', got %+v", entries[1])
+	}
+	if entries[2].IsDir || entries[2].Name != "b.go" {
+		t.Fatalf("expected third entry to be file 'b.go', got %+v", entries[2])
+	}
+
+	// Move cursor onto file 'a.txt' and verify preview loads for it.
+	prevCallsBefore := len(eng.previewCalls)
+	runCmd(app, sendKey(app, "j"))
+	if len(eng.previewCalls) <= prevCallsBefore {
+		t.Fatalf("expected RenderFileDiff to be called when moving onto a file in Tree mode")
+	}
+	lastPreview := eng.previewCalls[len(eng.previewCalls)-1]
+	if lastPreview.snapPath != filepath.Join(snapProjDir, "a.txt") {
+		t.Errorf("unexpected preview snapPath: %q", lastPreview.snapPath)
+	}
+
+	// Move back up to 'sub' and press Enter to descend.
+	runCmd(app, sendKey(app, "k"))
+	runCmd(app, sendKey(app, "enter"))
+	if app.treeRelPath != "/proj/sub" {
+		t.Fatalf("expected treeRelPath='/proj/sub', got %q", app.treeRelPath)
+	}
+	if app.focus != paneFiles {
+		t.Fatalf("expected focus to stay on paneFiles when descending into dir")
+	}
+	if !strings.Contains(app.View(), "Files [Tree: /proj/sub]") {
+		t.Errorf("expected header Files [Tree: /proj/sub]")
+	}
+
+	subEntries := app.visibleTreeEntries()
+	if len(subEntries) != 2 || !subEntries[0].IsParent || subEntries[0].Name != ".." || subEntries[1].Name != "nested.txt" {
+		t.Fatalf("unexpected subdir entries: %+v", subEntries)
+	}
+
+	// Select nested.txt and test Restore modal opens for it, then Enter focuses Preview.
+	runCmd(app, sendKey(app, "j"))
+	sendKey(app, "r")
+	if app.activeModal != modalRestore || app.restoreModal.targetLabel != "/proj/sub/nested.txt" {
+		t.Fatalf("expected restore modal for /proj/sub/nested.txt, got modal=%v target=%q", app.activeModal, app.restoreModal.targetLabel)
+	}
+	sendKey(app, "esc")
+	sendKey(app, "enter")
+	if app.focus != panePreview {
+		t.Fatalf("expected Enter on file in Tree mode to focus panePreview")
+	}
+
+	// Return to Files pane, select '..', and press Enter to go back up.
+	sendKey(app, "2")
+	runCmd(app, sendKey(app, "k"))
+	runCmd(app, sendKey(app, "enter"))
+	if app.treeRelPath != "/proj" {
+		t.Fatalf("expected treeRelPath='/proj' after '..', got %q", app.treeRelPath)
+	}
+
+	// Toggle back to Changed mode.
+	runCmd(app, sendKey(app, "t"))
+	if app.fileTreeMode {
+		t.Fatalf("expected fileTreeMode=false after second 't'")
+	}
+	if !strings.Contains(app.View(), "Files [Changed]") {
+		t.Errorf("expected Files [Changed] header after toggling back")
+	}
+}
+
+func TestRestoreModalUseSudo(t *testing.T) {
+	eng := newStubEngine()
+	app := NewApp(eng, config.DefaultConfig(), testTargetDir())
+	runCmd(app, app.Init())
+
+	sendKey(app, "r")
+	if app.activeModal != modalRestore {
+		t.Fatalf("expected modalRestore")
+	}
+	if app.restoreModal.opts.UseSudo {
+		t.Fatalf("expected UseSudo=false by default")
+	}
+
+	// Toggle UseSudo via 'u' shortcut.
+	sendKey(app, "u")
+	if !app.restoreModal.opts.UseSudo {
+		t.Fatalf("expected UseSudo=true after pressing 'u'")
+	}
+	if !strings.Contains(app.View(), "interactive sudo TTY") {
+		t.Errorf("expected modal view to show sudo enabled state")
+	}
+
+	cmdArgs := eng.BuildRestoreCommand(app.restoreModal.opts)
+	if len(cmdArgs) == 0 || cmdArgs[0] != "sudo" {
+		t.Fatalf("expected BuildRestoreCommand to start with 'sudo', got %v", cmdArgs)
+	}
+
+	// Toggle back off via 'u'.
+	sendKey(app, "u")
+	if app.restoreModal.opts.UseSudo {
+		t.Fatalf("expected UseSudo=false after second 'u'")
+	}
+	cmdArgsNoSudo := eng.BuildRestoreCommand(app.restoreModal.opts)
+	if len(cmdArgsNoSudo) == 0 || cmdArgsNoSudo[0] != "rsync" {
+		t.Fatalf("expected BuildRestoreCommand to start with 'rsync' without sudo, got %v", cmdArgsNoSudo)
+	}
+}
+
+func TestCommitAndDropPermissionDeniedSudoPrompt(t *testing.T) {
+	eng := newStubEngine()
+	eng.createErr = fmt.Errorf("cannot create snapshot: permission denied")
+	eng.destroyErr = fmt.Errorf("cannot destroy snapshot: operation not permitted")
+
+	app := NewApp(eng, config.DefaultConfig(), testTargetDir())
+	runCmd(app, app.Init())
+
+	// Commit permission denied -> pendingSudo populated and zfs allow hint shown.
+	sendKey(app, "c")
+	runCmd(app, sendKey(app, "enter"))
+	if app.activeModal != modalCommit {
+		t.Fatalf("expected commit modal to stay open on permission error")
+	}
+	if app.commitModal.pendingSudo == nil {
+		t.Fatalf("expected commitModal.pendingSudo to be set")
+	}
+	if !strings.HasPrefix(app.commitModal.pendingSudo.description, "sudo zfs snapshot tank/home@") {
+		t.Errorf("unexpected pendingSudo description: %q", app.commitModal.pendingSudo.description)
+	}
+	commitView := app.View()
+	if !strings.Contains(commitView, "zfs allow") || !strings.Contains(commitView, "press [s]") {
+		t.Errorf("expected commit modal to show sudo retry prompt and zfs allow hint, got:\n%s", commitView)
+	}
+	sendKey(app, "esc")
+
+	// Drop permission denied -> pendingSudo populated and zfs allow hint shown.
+	sendKey(app, "D")
+	sendKey(app, "tab")
+	runCmd(app, sendKey(app, "enter"))
+	if app.activeModal != modalDrop {
+		t.Fatalf("expected drop modal to stay open on permission error")
+	}
+	if app.dropModal.pendingSudo == nil {
+		t.Fatalf("expected dropModal.pendingSudo to be set")
+	}
+	if app.dropModal.pendingSudo.description != "sudo zfs destroy tank/home@20261205_120000" {
+		t.Errorf("unexpected drop pendingSudo description: %q", app.dropModal.pendingSudo.description)
+	}
+	dropView := app.View()
+	if !strings.Contains(dropView, "zfs allow") || !strings.Contains(dropView, "press [s]") {
+		t.Errorf("expected drop modal to show sudo retry prompt and zfs allow hint, got:\n%s", dropView)
+	}
+}
+
+func TestSetCWDFileOnQuit(t *testing.T) {
+	eng := newStubEngine()
+	app := NewApp(eng, config.DefaultConfig(), testTargetDir())
+	cwdFile := filepath.Join(t.TempDir(), "cwd.out")
+	app.SetCWDFile(cwdFile)
+	runCmd(app, app.Init())
+
+	// Quit cleanly via 'q' (ActionQuit).
+	sendKey(app, "q")
+
+	data, err := os.ReadFile(cwdFile)
+	if err != nil {
+		t.Fatalf("expected cwdFile to be written on quit: %v", err)
+	}
+	want := "/home/.zfs/snapshot/20261205_120000/dk/proj"
+	if string(data) != want {
+		t.Fatalf("cwdFile content = %q, want %q", string(data), want)
+	}
+
+	// Fallback to tc.LivePath when no snapshots exist.
+	engEmpty := newStubEngine()
+	engEmpty.snaps = nil
+	appEmpty := NewApp(engEmpty, config.DefaultConfig(), testTargetDir())
+	cwdFile2 := filepath.Join(t.TempDir(), "cwd_empty.out")
+	appEmpty.SetCWDFile(cwdFile2)
+	runCmd(appEmpty, appEmpty.Init())
+
+	sendKey(appEmpty, "q")
+	data2, err := os.ReadFile(cwdFile2)
+	if err != nil {
+		t.Fatalf("expected cwdFile2 to be written on quit: %v", err)
+	}
+	if string(data2) != "/home/dk/proj" {
+		t.Fatalf("cwdFile2 content = %q, want %q", string(data2), "/home/dk/proj")
 	}
 }

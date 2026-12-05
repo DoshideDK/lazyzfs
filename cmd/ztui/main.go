@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -9,16 +8,18 @@ import (
 	"strings"
 
 	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/dk/zfs-tui/internal/cli"
 	"github.com/dk/zfs-tui/internal/config"
 	"github.com/dk/zfs-tui/internal/core"
 	"github.com/dk/zfs-tui/internal/tui"
 )
 
-const version = "0.2.0-beta"
+const version = "0.3.0"
 
 func main() {
 	var (
 		configPath         string
+		cwdFile            string
 		printDefaultConfig bool
 		checkConfig        bool
 		mockDir            string
@@ -28,6 +29,7 @@ func main() {
 	)
 
 	flag.StringVar(&configPath, "config", "", "Path to custom config.toml")
+	flag.StringVar(&cwdFile, "cwd-file", "", "Write the active snapshot directory path to this file on TUI exit")
 	flag.BoolVar(&printDefaultConfig, "print-default-config", false, "Print default TOML configuration and exit")
 	flag.BoolVar(&checkConfig, "check-config", false, "Validate configuration and display active keybindings")
 	flag.StringVar(&mockDir, "mock", "", "Run against an existing mock ZFS directory (for non-ZFS machines)")
@@ -36,10 +38,15 @@ func main() {
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] [path]               Launch interactive TUI on path (default: current directory)\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] log [path]           List snapshots (HEAD~N) for path\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] history <file>       Show deduplicated version history for a file\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] diff [-s ref] [path] Show colored diff against a snapshot\n\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] [path]                               Launch interactive TUI (default: current directory)\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] log [path]                           List snapshots (HEAD~N) for path\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] history [--all] <file>               Show deduplicated version history for a file\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] diff [-s ref] [path ...]             Show colored diff against a snapshot\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] restore [--hard|--soft] [-n] [...]   Restore files/dirs from a snapshot (zr equivalent)\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] commit [-m msg] [-f] [path]          Create a ZFS snapshot (zcommit equivalent)\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] drop [-m name | ref] [path]          Destroy a ZFS snapshot (zdrop equivalent)\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] path [--live|--snap-root|-s ref]     Resolve snapshot/live path for shell cd\n")
+		fmt.Fprintf(os.Stderr, "  ztui [flags] init zsh                             Print zsh wrappers & completion script\n\n")
 		fmt.Fprintf(os.Stderr, "Flags:\n")
 		flag.PrintDefaults()
 	}
@@ -103,22 +110,12 @@ func main() {
 	svc := core.NewService(b)
 	args := flag.Args()
 
-	// Dispatch lightweight CLI subcommands.
-	if len(args) > 0 {
-		switch args[0] {
-		case "log":
-			runLogCmd(svc, cfg, pickTarget(args[1:], defaultTarget))
-			return
-		case "history":
-			if len(args) < 2 {
-				fatal(fmt.Errorf("usage: ztui history <file>"))
-			}
-			runHistoryCmd(svc, cfg, args[1])
-			return
-		case "diff":
-			runDiffCmd(svc, cfg, args[1:], defaultTarget)
-			return
+	if len(args) > 0 && cli.IsSubcommand(args[0]) {
+		code := cli.Run(svc, cfg, args, defaultTarget, os.Stdout, os.Stderr)
+		if code != 0 {
+			os.Exit(code)
 		}
+		return
 	}
 
 	target := pickTarget(args, defaultTarget)
@@ -129,7 +126,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := tui.Run(svc, cfg, tc); err != nil {
+	if err := tui.RunWithOptions(svc, cfg, tc, cwdFile); err != nil {
 		fatal(err)
 	}
 }
@@ -146,109 +143,6 @@ func pickTarget(args []string, fallback string) string {
 		return "."
 	}
 	return cwd
-}
-
-func runLogCmd(svc *core.Service, cfg *config.Config, target string) {
-	tc, err := svc.ResolveContext(target)
-	if err != nil {
-		fatal(err)
-	}
-	snaps, err := svc.ListFilteredSnapshots(context.Background(), tc)
-	if err != nil {
-		fatal(err)
-	}
-	if len(snaps) == 0 {
-		fmt.Printf("No snapshots found for %s (%s)\n", tc.Dataset, tc.LivePath)
-		return
-	}
-	fmt.Printf("=== Snapshot Log: %s (path: %s) ===\n", tc.Dataset, displayRel(tc.RelPath))
-	for _, s := range snaps {
-		fmt.Printf("  %-8s  %-28s  [%s]\n", s.Label, s.Snapshot.Name, s.Snapshot.CreatedAt.Local().Format(cfg.UI.DateFormat))
-	}
-}
-
-func runHistoryCmd(svc *core.Service, cfg *config.Config, target string) {
-	tc, err := svc.ResolveContext(target)
-	if err != nil {
-		fatal(err)
-	}
-	versions, err := svc.FileHistory(context.Background(), tc, tc.RelPath, false)
-	if err != nil {
-		fatal(err)
-	}
-	if len(versions) == 0 {
-		fmt.Printf("No history found for %s\n", tc.LivePath)
-		return
-	}
-	fmt.Printf("=== File History: %s (%s) ===\n", displayRel(tc.RelPath), tc.Dataset)
-	for _, v := range versions {
-		folded := ""
-		if v.Collapsed > 0 {
-			folded = fmt.Sprintf(" (+%d unchanged)", v.Collapsed)
-		}
-		fmt.Printf("  %-8s  %-9s  %-24s  [%s]  %dB (delta %+dB)%s\n",
-			v.SnapRef.Label,
-			v.Status,
-			v.SnapRef.Snapshot.Name,
-			v.SnapRef.Snapshot.CreatedAt.Local().Format(cfg.UI.DateFormat),
-			v.Size,
-			v.SizeDelta,
-			folded,
-		)
-	}
-}
-
-func runDiffCmd(svc *core.Service, cfg *config.Config, args []string, fallback string) {
-	fs := flag.NewFlagSet("diff", flag.ExitOnError)
-	snapRef := fs.String("s", "HEAD", "Snapshot reference (HEAD, HEAD~N, or snapshot name)")
-	_ = fs.Parse(args)
-
-	target := pickTarget(fs.Args(), fallback)
-	tc, err := svc.ResolveContext(target)
-	if err != nil {
-		fatal(err)
-	}
-	snaps, err := svc.ListFilteredSnapshots(context.Background(), tc)
-	if err != nil {
-		fatal(err)
-	}
-	chosen, err := core.ResolveHeadRef(snaps, *snapRef)
-	if err != nil {
-		fatal(err)
-	}
-
-	if tc.IsDir {
-		entries, usedFallback, err := svc.DiffDirectory(context.Background(), tc, chosen.Snapshot.Name, "")
-		if err != nil {
-			fatal(err)
-		}
-		mode := "zfs diff"
-		if usedFallback {
-			mode = "walk fallback"
-		}
-		fmt.Printf("=== Diff (%s): @%s -> LIVE (%s) ===\n", mode, chosen.Snapshot.Name, displayRel(tc.RelPath))
-		if len(entries) == 0 {
-			fmt.Println("  (identical)")
-			return
-		}
-		for _, e := range entries {
-			fmt.Printf("  %s  %s\n", e.Kind, e.RelPath)
-		}
-		return
-	}
-
-	res, err := svc.RenderFileDiff(context.Background(), chosen.SnapPath, tc.LivePath, core.DiffModeUnified, cfg.Tools.DiffRenderer)
-	if err != nil {
-		fatal(err)
-	}
-	if res.Identical {
-		fmt.Printf("Identical: @%s vs LIVE (%s)\n", chosen.Snapshot.Name, displayRel(tc.RelPath))
-		return
-	}
-	fmt.Print(res.Content)
-	if !strings.HasSuffix(res.Content, "\n") {
-		fmt.Println()
-	}
 }
 
 func printConfigCheck(cfg *config.Config) {
@@ -286,13 +180,6 @@ func printDemoSummary(mb *backend.MockBackend, cfg *config.Config) {
 			}
 		}
 	}
-}
-
-func displayRel(rel string) string {
-	if rel == "" {
-		return "/"
-	}
-	return rel
 }
 
 func fatal(err error) {
