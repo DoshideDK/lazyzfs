@@ -13,17 +13,51 @@ func TestBuildTmuxConfDisablesPrefixAndAvoidsAltHJKL(t *testing.T) {
 		"set -g prefix None",
 		"unbind-key -a",
 		"set -g status off",
+		"set -g set-titles off",
+		"set -g allow-rename off",
+		"set -g automatic-rename off",
 		"set -sg escape-time 0",
 		"set -g mouse on",
 		"bind-key -n F6 select-pane -t :.+",
 		"bind-key -n [ send-keys -t tm:0.0 j",
 		"bind-key -n ] send-keys -t tm:0.0 k",
 		"bind-key -n Q send-keys -t tm:0.0 Q",
+		"allow-passthrough on",
 		`set-hook -g pane-exited "kill-server"`,
 	} {
 		if !strings.Contains(conf, want) {
 			t.Errorf("expected BuildTmuxConf() to contain %q", want)
 		}
+	}
+
+	nestedConf := BuildTmuxConfWithNested(true)
+	if !strings.Contains(nestedConf, "allow-passthrough off") || strings.Contains(nestedConf, "allow-passthrough on") {
+		t.Errorf("expected nested tmux conf to disable allow-passthrough, got:\n%s", nestedConf)
+	}
+
+	if !IsInsideMultiplexer(func(k string) string {
+		if k == "TMUX" {
+			return "/tmp/tmux-1000/default,1,0"
+		}
+		return ""
+	}) {
+		t.Errorf("expected TMUX env to be detected as multiplexer")
+	}
+	if !IsInsideMultiplexer(func(k string) string {
+		if k == "TERM" {
+			return "tmux-256color"
+		}
+		return ""
+	}) {
+		t.Errorf("expected TERM=tmux-256color (SSH from local tmux) to be detected as multiplexer")
+	}
+	if IsInsideMultiplexer(func(k string) string {
+		if k == "TERM" {
+			return "xterm-kitty"
+		}
+		return ""
+	}) {
+		t.Errorf("expected direct xterm-kitty not to be detected as multiplexer")
 	}
 
 	for _, forbidden := range []string{"M-h", "M-l", "M-j", "M-k", "Alt+h", "Alt+l"} {

@@ -90,8 +90,9 @@ func Run(opts Options) error {
 	}
 	defer os.RemoveAll(tmpDir)
 
+	inMultiplexer := IsInsideMultiplexer(os.Getenv)
 	confPath := filepath.Join(tmpDir, "tmux.conf")
-	if err := os.WriteFile(confPath, []byte(BuildTmuxConf()), 0o600); err != nil {
+	if err := os.WriteFile(confPath, []byte(BuildTmuxConfWithNested(inMultiplexer)), 0o600); err != nil {
 		return fmt.Errorf("write ephemeral tmux.conf: %w", err)
 	}
 
@@ -154,15 +155,41 @@ func Run(opts Options) error {
 	return nil
 }
 
-// BuildTmuxConf returns an isolated tmux configuration that never intercepts outer tmux
-// prefixes or Alt+h/j/k/l navigation keys, hides the status bar, eliminates Esc delay,
-// enables truecolor + Kitty/Sixel passthrough, and binds F6 to toggle left/right focus.
+// IsInsideMultiplexer reports whether the current process is already running inside an outer
+// tmux or GNU screen session (including over SSH where $TMUX is unset but $TERM is tmux-*/screen-*).
+func IsInsideMultiplexer(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	if getenv("TMUX") != "" || getenv("STY") != "" {
+		return true
+	}
+	term := strings.ToLower(strings.TrimSpace(getenv("TERM")))
+	return strings.HasPrefix(term, "tmux") || strings.HasPrefix(term, "screen")
+}
+
+// BuildTmuxConf returns an isolated tmux configuration assuming a direct terminal (non-nested).
 func BuildTmuxConf() string {
+	return BuildTmuxConfWithNested(false)
+}
+
+// BuildTmuxConfWithNested returns an isolated tmux configuration that never intercepts outer tmux
+// prefixes or Alt+h/j/k/l navigation keys, hides the status bar, eliminates Esc delay,
+// disables terminal/window title mutations, and only enables allow-passthrough when not nested
+// inside an outer tmux/screen (preventing raw Kitty APC probe sequences from leaking into outer tmux).
+func BuildTmuxConfWithNested(nested bool) string {
+	passthroughLine := `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough on'`
+	if nested {
+		passthroughLine = `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough off'`
+	}
 	return strings.Join([]string{
 		"# Ephemeral lazyzfs Time Machine layout configuration",
 		"set -g prefix None",
 		"unbind-key -a",
 		"set -g status off",
+		"set -g set-titles off",
+		"set -g allow-rename off",
+		"set -g automatic-rename off",
 		"set -sg escape-time 0",
 		"set -g mouse on",
 		"set -g focus-events on",
@@ -177,8 +204,9 @@ func BuildTmuxConf() string {
 		"bind-key -n ] send-keys -t tm:0.0 k",
 		// Q quits Time Machine from either pane and writes the active directory to CWDFile (shell cds on exit).
 		"bind-key -n Q send-keys -t tm:0.0 Q",
-		// Enable passthrough on tmux >= 3.3 so Yazi Kitty/Sixel image previews & OSC52 pass through.
-		`if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough on'`,
+		// Only enable passthrough when NOT nested inside an outer tmux/screen so Yazi's Kitty APC probes
+		// never leak as raw text/title garbage into an outer tmux session.
+		passthroughLine,
 		// Exiting either pane cleanly closes the entire Time Machine session.
 		`set-hook -g pane-exited "kill-server"`,
 		"",
