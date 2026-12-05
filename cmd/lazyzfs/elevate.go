@@ -7,9 +7,8 @@ import (
 )
 
 const (
-	envNoElevate       = "LAZYZFS_NO_ELEVATE"
-	envLegacyNoElevate = "ZTUI_NO_ELEVATE"
-	envElevated        = "LAZYZFS_ELEVATED"
+	envNoElevate = "LAZYZFS_NO_ELEVATE"
+	envElevated  = "LAZYZFS_ELEVATED"
 )
 
 // shouldAttemptElevate decides whether lazyzfs should silently re-exec itself via passwordless sudo.
@@ -17,7 +16,7 @@ func shouldAttemptElevate(autoElevate, noElevateFlag, isMock bool, subcmd string
 	if !autoElevate || noElevateFlag || isMock || euid == 0 {
 		return false
 	}
-	if getenv(envNoElevate) == "1" || getenv(envLegacyNoElevate) == "1" || getenv(envElevated) == "1" {
+	if getenv(envNoElevate) == "1" || getenv(envElevated) == "1" {
 		return false
 	}
 	// Skip elevation for lightweight read-only shell/Yazi helpers so they stay instant (<30ms).
@@ -28,7 +27,7 @@ func shouldAttemptElevate(autoElevate, noElevateFlag, isMock bool, subcmd string
 	return true
 }
 
-// buildElevateArgs constructs `sudo -n -E env HOME=... PATH=... ZTUI_ELEVATED=1 <exe> <args...>`.
+// buildElevateArgs constructs `sudo -n -E env HOME=... PATH=... LAZYZFS_ELEVATED=1 <exe> <args...>`.
 // Explicitly forwarding HOME and PATH preserves user configs (yazi, nvim) and linuxbrew binaries
 // even when sudo enforces secure_path.
 func buildElevateArgs(exePath string, origArgs []string, home, pathEnv string) []string {
@@ -45,7 +44,7 @@ func buildElevateArgs(exePath string, origArgs []string, home, pathEnv string) [
 }
 
 // maybeElevate silently replaces the current process with root privileges when passwordless sudo
-// is available. If sudo is absent or requires a password, it returns immediately and ztui continues
+// is available. If sudo is absent or requires a password, it returns immediately and lazyzfs continues
 // normally as the current user without blocking on a password prompt.
 func maybeElevate(autoElevate, noElevateFlag, isMock bool, subcmd string) {
 	if !shouldAttemptElevate(autoElevate, noElevateFlag, isMock, subcmd, os.Geteuid(), os.Getenv) {

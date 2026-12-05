@@ -133,7 +133,7 @@ open_difftool = ["e", "m"]
    - 未知的 `ActionID`（提示拼写错误，防止配置静默失效）。
    - 同一 `Scope` 下的按键冲突（明确报出哪两个 Action 冲突）。
 4. **配置导出命令**：
-   提供 `ztui --print-default-config`，用户可直接重定向生成带注释的完整配置模板：
+   提供 `lazyzfs --print-default-config`，用户可直接重定向生成带注释的完整配置模板：
    ```bash
-   ztui --print-default-config > ~/.config/zfs-tui/config.toml
+   lazyzfs --print-default-config > ~/.config/zfs-tui/config.toml
    ```

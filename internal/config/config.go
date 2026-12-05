@@ -31,9 +31,9 @@ type UIConfig struct {
 	DateFormat  string `toml:"date_format"`
 }
 
-// PrivilegeConfig controls privilege escalation for ztui, zfs, and rsync.
+// PrivilegeConfig controls privilege escalation for lazyzfs, zfs, and rsync.
 type PrivilegeConfig struct {
-	AutoElevate bool   `toml:"auto_elevate"` // Automatically re-exec ztui via passwordless `sudo -n -E` (like `s ztui`)
+	AutoElevate bool   `toml:"auto_elevate"` // Automatically re-exec lazyzfs via passwordless `sudo -n -E` (like `s lazyzfs`)
 	ZFSSudo     string `toml:"zfs_sudo"`     // auto | always | never
 	RestoreSudo bool   `toml:"restore_sudo"` // default UseSudo for restore modal & CLI zr when non-root
 }
@@ -83,27 +83,16 @@ func DefaultConfig() *Config {
 	return cfg
 }
 
-// DefaultConfigPath returns the XDG-compliant default config file path.
-// It prefers ~/.config/lazyzfs/config.toml and falls back to ~/.config/zfs-tui/config.toml if present.
+// DefaultConfigPath returns the XDG-compliant default config file path (~/.config/lazyzfs/config.toml).
 func DefaultConfigPath() string {
-	var base string
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		base = xdg
-	} else if home, err := os.UserHomeDir(); err == nil {
-		base = filepath.Join(home, ".config")
+		return filepath.Join(xdg, "lazyzfs", "config.toml")
 	}
-	if base == "" {
+	home, err := os.UserHomeDir()
+	if err != nil {
 		return ""
 	}
-	primary := filepath.Join(base, "lazyzfs", "config.toml")
-	if _, err := os.Stat(primary); err == nil {
-		return primary
-	}
-	legacy := filepath.Join(base, "zfs-tui", "config.toml")
-	if _, err := os.Stat(legacy); err == nil {
-		return legacy
-	}
-	return primary
+	return filepath.Join(home, ".config", "lazyzfs", "config.toml")
 }
 
 // Load reads configuration from customPath (or the default XDG path if empty).
@@ -191,7 +180,7 @@ func DefaultConfigTOML() string {
 	buf.WriteString("date_format = \"2006-01-02 15:04\"\n\n")
 
 	buf.WriteString("[privilege]\n")
-	buf.WriteString("# Automatically re-exec ztui via passwordless `sudo -n -E` preserving HOME & PATH (equivalent to `s ztui`)\n")
+	buf.WriteString("# Automatically re-exec lazyzfs via passwordless `sudo -n -E` preserving HOME & PATH (equivalent to `s lazyzfs`)\n")
 	buf.WriteString("auto_elevate = true\n")
 	buf.WriteString("# Fallback when running non-root: \"auto\" (try sudo -n on permission denied) | \"always\" | \"never\"\n")
 	buf.WriteString("zfs_sudo = \"auto\"\n")

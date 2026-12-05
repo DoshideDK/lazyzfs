@@ -20,7 +20,6 @@ lz() {
   rm -f -- "$tmp"
   return $rc
 }
-alias zt='lz'
 
 # Jump to <mountpoint>/.zfs/snapshot (or print with -p).
 zsnap() {

@@ -37,7 +37,7 @@ func TestShouldAttemptElevate(t *testing.T) {
 		}
 		return ""
 	}) {
-		t.Fatalf("expected no re-elevation when ZTUI_ELEVATED=1")
+		t.Fatalf("expected no re-elevation when LAZYZFS_ELEVATED=1")
 	}
 	if shouldAttemptElevate(true, false, false, "", 1000, func(k string) string {
 		if k == envNoElevate {
@@ -45,13 +45,13 @@ func TestShouldAttemptElevate(t *testing.T) {
 		}
 		return ""
 	}) {
-		t.Fatalf("expected no elevation when ZTUI_NO_ELEVATE=1")
+		t.Fatalf("expected no elevation when LAZYZFS_NO_ELEVATE=1")
 	}
 }
 
 func TestBuildElevateArgs(t *testing.T) {
 	got := buildElevateArgs(
-		"/mnt/zpool/home/dk/.local/bin/ztui",
+		"/mnt/zpool/home/dk/.local/bin/lazyzfs",
 		[]string{"--cwd-file", "/tmp/cwd", "/mnt/zpool/app"},
 		"/mnt/zpool/home/dk",
 		"/home/linuxbrew/.linuxbrew/bin:/usr/bin",
@@ -61,7 +61,7 @@ func TestBuildElevateArgs(t *testing.T) {
 		"HOME=/mnt/zpool/home/dk",
 		"PATH=/home/linuxbrew/.linuxbrew/bin:/usr/bin",
 		"LAZYZFS_ELEVATED=1",
-		"/mnt/zpool/home/dk/.local/bin/ztui",
+		"/mnt/zpool/home/dk/.local/bin/lazyzfs",
 		"--cwd-file", "/tmp/cwd", "/mnt/zpool/app",
 	}
 	if !reflect.DeepEqual(got, want) {

@@ -1,6 +1,6 @@
 BINARY := lazyzfs
 BIN_DIR := bin
-PKG := ./cmd/ztui
+PKG := ./cmd/lazyzfs
 LDFLAGS := -s -w
 
 # TrueNAS 部署配置（可通过命令行覆盖：make deploy HOST=admin@truenas）

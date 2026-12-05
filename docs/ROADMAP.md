@@ -33,7 +33,7 @@
 ---
 
 ## Milestone 2：TUI MVP（Workspace 视图 + 外部工具接力） ✅
-**目标**：跑起可用的三栏 TUI，支持 `ztui --mock <dir>` 实时交互体验。
+**目标**：跑起可用的三栏 TUI，支持 `lazyzfs --mock <dir>` 实时交互体验。
 
 - [x] `internal/tui/app.go`：Bubble Tea 顶层状态机、异步命令调度与 `context.WithCancel` 防抖
 - [x] Workspace 三栏自适应布局（Snapshots / Changed Files / Preview Diff）
@@ -42,14 +42,14 @@
 - [x] `Restore` 确认弹窗（切换 Soft/Hard、切换 Auto-snapshot、一键预览 Dry-run 输出、执行恢复）
 - [x] **验收标准**：
   - TUI 状态机按键流自动化测试通过
-  - `ztui --mock` 手工实测：浏览快照、看彩色 diff、按 `y` 进 `yazi` 退出无缝返回、按 `r` 触发 dry-run 并成功恢复文件
+  - `lazyzfs --mock` 手工实测：浏览快照、看彩色 diff、按 `y` 进 `yazi` 退出无缝返回、按 `r` 触发 dry-run 并成功恢复文件
 
 ---
 
 ## Milestone 3：GitHub History 视图 + 快照生命周期管理 ✅
 **目标**：补齐单文件历史视角和完整快照增删、双快照对比能力。
 
-- [x] File History 视图（`ztui path/to/file` 直达，或 Workspace 按 `H` 切换）
+- [x] File History 视图（`lazyzfs path/to/file` 直达，或 Workspace 按 `H` 切换）
 - [x] `Base` 切换（`对比 Live` ↔ `对比上一版`）
 - [x] `Commit` 弹窗（自定义快照名、非法字符清洗、重名提示）与 `Drop` 二次确认弹窗
 - [x] 快照面板 `[space]` 固定 Base 快照，支持任意两快照 `A ↔ B` 对比
@@ -63,5 +63,5 @@
 
 - [x] Files 面板 `[t]` 完整快照目录树浏览（进入子目录/`..`/支持直接看历史、恢复与 yazi 打开）
 - [x] 权限不足友好提示（引导 `zfs allow`）与 Commit/Drop/Restore 的交互式 `sudo` 终端接力
-- [x] Shell Wrapper 集成（`--cwd-file` + `ztui init zsh` 生成 `zt`/`zsnap`/`zwd`/`zl`/`zr`/`zcommit`/`zdrop`/`zlog`/`zdiff` 及全套 zsh 补全）
+- [x] Shell Wrapper 集成（`--cwd-file` + `lazyzfs init zsh` 生成 `zt`/`zsnap`/`zwd`/`zl`/`zr`/`zcommit`/`zdrop`/`zlog`/`zdiff` 及全套 zsh 补全）
 - [x] 完整 CLI 子命令移植（`internal/cli` 覆盖 `log`/`history`/`diff`/`restore`/`commit`/`drop`/`path`/`complete-snaps`/`init zsh`）

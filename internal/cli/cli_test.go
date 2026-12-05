@@ -386,7 +386,6 @@ func TestInitZshSubcommand(t *testing.T) {
 	}
 	required := []string{
 		"lz()",
-		"alias zt='lz'",
 		"--cwd-file",
 		"zsnap()",
 		"zwd()",

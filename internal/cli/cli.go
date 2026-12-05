@@ -17,7 +17,7 @@ import (
 	"github.com/dk/zfs-tui/internal/core"
 )
 
-// IsSubcommand reports whether arg is a recognized ztui CLI subcommand.
+// IsSubcommand reports whether arg is a recognized lazyzfs CLI subcommand.
 func IsSubcommand(arg string) bool {
 	switch arg {
 	case "log", "history", "diff", "restore", "commit", "drop", "path", "step", "complete-snaps", "init":
@@ -74,7 +74,7 @@ func runLog(svc core.Engine, cfg *config.Config, args []string, defaultTarget st
 		a := args[i]
 		switch a {
 		case "-h", "--help":
-			fmt.Fprintln(stdout, "Usage: ztui log [path]")
+			fmt.Fprintln(stdout, "Usage: lazyzfs log [path]")
 			return 0
 		case "--":
 			pos = append(pos, args[i+1:]...)
@@ -125,7 +125,7 @@ func runHistory(svc core.Engine, cfg *config.Config, args []string, defaultTarge
 		a := args[i]
 		switch a {
 		case "-h", "--help":
-			fmt.Fprintln(stdout, "Usage: ztui history [--all] <file>")
+			fmt.Fprintln(stdout, "Usage: lazyzfs history [--all] <file>")
 			return 0
 		case "--all", "-a":
 			includeUnchanged = true
@@ -142,7 +142,7 @@ func runHistory(svc core.Engine, cfg *config.Config, args []string, defaultTarge
 	}
 
 	if len(pos) == 0 {
-		fmt.Fprintln(stderr, "Usage: ztui history [--all] <file>")
+		fmt.Fprintln(stderr, "Usage: lazyzfs history [--all] <file>")
 		return 2
 	}
 
@@ -191,7 +191,7 @@ func runDiff(svc core.Engine, cfg *config.Config, args []string, defaultTarget s
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(stdout, "Usage: ztui diff [-s SNAP] [path ...]")
+			fmt.Fprintln(stdout, "Usage: lazyzfs diff [-s SNAP] [path ...]")
 			return 0
 		case a == "-s" || a == "--snap":
 			if i+1 >= len(args) {
@@ -297,7 +297,7 @@ func runRestore(svc core.Engine, cfg *config.Config, args []string, defaultTarge
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(stdout, "Usage: ztui restore [--hard|--soft|--mixed] [-s SNAP] [-n|--dry] [-p] [--no-snap] [--sudo] [SNAP] [-- paths...]")
+			fmt.Fprintln(stdout, "Usage: lazyzfs restore [--hard|--soft|--mixed] [-s SNAP] [-n|--dry] [-p] [--no-snap] [--sudo] [SNAP] [-- paths...]")
 			return 0
 		case a == "--hard":
 			mode = core.RestoreHard
@@ -466,7 +466,7 @@ func runCommit(svc core.Engine, args []string, defaultTarget string, stdout, std
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(stdout, "Usage: ztui commit [-m \"message\"] [-f] [path]")
+			fmt.Fprintln(stdout, "Usage: lazyzfs commit [-m \"message\"] [-f] [path]")
 			return 0
 		case a == "-m" || a == "--message":
 			if i+1 >= len(args) {
@@ -536,7 +536,7 @@ func runDrop(svc core.Engine, args []string, defaultTarget string, stdout, stder
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(stdout, "Usage: ztui drop [-m name | SNAP] [path]")
+			fmt.Fprintln(stdout, "Usage: lazyzfs drop [-m name | SNAP] [path]")
 			return 0
 		case a == "-m" || a == "--name":
 			if i+1 >= len(args) {
@@ -568,7 +568,7 @@ func runDrop(svc core.Engine, args []string, defaultTarget string, stdout, stder
 		targetArg = firstOrEmpty(pos)
 	} else {
 		if len(pos) == 0 {
-			fmt.Fprintln(stderr, "Usage: ztui drop [-m name | SNAP] [path]")
+			fmt.Fprintln(stderr, "Usage: lazyzfs drop [-m name | SNAP] [path]")
 			return 2
 		}
 		snapRef = pos[0]
@@ -624,7 +624,7 @@ func runPath(svc core.Engine, args []string, defaultTarget string, stdout, stder
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(stdout, "Usage: ztui path [--live | --snap-root | -s SNAP] [path]")
+			fmt.Fprintln(stdout, "Usage: lazyzfs path [--live | --snap-root | -s SNAP] [path]")
 			return 0
 		case a == "--live":
 			modeLive = true
@@ -757,7 +757,7 @@ func runCompleteSnaps(svc core.Engine, args []string, defaultTarget string, stdo
 		a := args[i]
 		switch a {
 		case "-h", "--help":
-			fmt.Fprintln(stdout, "Usage: ztui complete-snaps [path]")
+			fmt.Fprintln(stdout, "Usage: lazyzfs complete-snaps [path]")
 			return 0
 		case "--":
 			pos = append(pos, args[i+1:]...)
@@ -790,7 +790,7 @@ func runCompleteSnaps(svc core.Engine, args []string, defaultTarget string, stdo
 
 func runInit(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "Usage: ztui init <zsh>")
+		fmt.Fprintln(stderr, "Usage: lazyzfs init <zsh>")
 		return 2
 	}
 	switch args[0] {
@@ -798,7 +798,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, ZshInitScript)
 		return 0
 	case "-h", "--help":
-		fmt.Fprintln(stdout, "Usage: ztui init <zsh>")
+		fmt.Fprintln(stdout, "Usage: lazyzfs init <zsh>")
 		return 0
 	default:
 		fmt.Fprintf(stderr, "Error: unsupported shell %q (supported: zsh)\n", args[0])
@@ -881,7 +881,7 @@ func dateFormat(cfg *config.Config) string {
 }
 
 
-// runStep implements `ztui step [--all] <older|newer|live> [path]` for native Yazi Time Machine navigation.
+// runStep implements `lazyzfs step [--all] <older|newer|live> [path]` for native Yazi Time Machine navigation.
 // By default it deduplicates snapshots recursively for the target cwd (skipping unchanged snapshots);
 // pass --all to step through every snapshot without deduplication.
 // Output format (tab-separated): <target_dir>\t<label>\t<snap_name>\t<dataset>
@@ -892,7 +892,7 @@ func runStep(svc core.Engine, args []string, defaultTarget string, stdout, stder
 	for _, a := range args {
 		switch a {
 		case "-h", "--help":
-			fmt.Fprintln(stdout, "Usage: ztui step [--all] <older|newer|live> [path]")
+			fmt.Fprintln(stdout, "Usage: lazyzfs step [--all] <older|newer|live> [path]")
 			return 0
 		case "--all":
 			includeAll = true
@@ -901,7 +901,7 @@ func runStep(svc core.Engine, args []string, defaultTarget string, stdout, stder
 		}
 	}
 	if len(pos) == 0 {
-		fmt.Fprintln(stdout, "Usage: ztui step [--all] <older|newer|live> [path]")
+		fmt.Fprintln(stdout, "Usage: lazyzfs step [--all] <older|newer|live> [path]")
 		return 2
 	}
 

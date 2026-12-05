@@ -29,7 +29,7 @@ Core 逻辑与 TUI 完全解耦，确保同一套核心能力既可驱动 TUI，
 
 ```text
 zfs-tui/
-├── cmd/ztui/
+├── cmd/lazyzfs/
 │   └── main.go                 # CLI 入口（支持路径参数、--mock 沙盒模式、--config）
 ├── internal/
 │   ├── config/
@@ -94,7 +94,7 @@ type Backend interface {
 
 ### 4.2 路径与 `HEAD~N` 上下文（沿用 `zfs.zsh` 理念）
 
-- 无论用户从 live 目录还是 `.zfs/snapshot/<snap>/...` 内启动 `ztui [path]`，统一归一化为：
+- 无论用户从 live 目录还是 `.zfs/snapshot/<snap>/...` 内启动 `lazyzfs [path]`，统一归一化为：
   - `Dataset`（如 `tank/home`）
   - `Mountpoint`（如 `/home`）
   - `RelPath`（如 `/dk/project` 或 `/dk/project/main.go`）
@@ -138,7 +138,7 @@ type Backend interface {
    - 左下：**Changed Files / Tree**（当前选中快照与 Live/Base 的变更文件列表，支持切换目录树模式）。
    - 右侧：**Preview / Diff**（Diff 视图 ↔ 原文内容视图一键切换）。
 2. **File History 视图（类 GitHub File History）**
-   - 传入文件路径启动 `ztui foo.go`，或在 Workspace 中对任意文件触发 `file_history` 进入。
+   - 传入文件路径启动 `lazyzfs foo.go`，或在 Workspace 中对任意文件触发 `file_history` 进入。
    - 左侧展示经过 `lstat` 去重后的有效版本节点；右侧实时联动显示 `选定版 ↔ 上一版` 或 `选定版 ↔ Live` 的 diff。
 
 ### 5.2 外部工具接力
@@ -159,7 +159,7 @@ type Backend interface {
 | **L1 单元测试** | 路径归一化、`HEAD~N` 解析、`zfs diff` 各类特殊字符输出解析、TOML 配置与快捷键冲突检测 | `go test` + 真实 OpenZFS 输出 fixture |
 | **L2 沙盒集成测试** | 并发 `lstat` 历史去重、真实 `rsync` Soft/Hard/Dry-run、Pre-restore 自动快照、目录差异降级 | `MockBackend` 在 `t.TempDir()` 构建真实 `.zfs/snapshot/<snap>/` 目录，并用**硬链接 (`os.Link`)** 模拟 ZFS COW 共享 inode 行为 |
 | **L3 TUI 状态机测试** | 面板导航、自定义快捷键重映射、异步 diff 加载与 `context` 取消、恢复/创建/删除弹窗流转 | 直接向 `App.Update(tea.KeyMsg)` 注入按键事件并断言模型状态与渲染输出 |
-| **L4 交互式人工验证** | 无 ZFS 环境下直接运行完整 TUI、实测 `yazi` / `nvim -d` 终端切换与配色布局 | `ztui --mock <demo_dir>`（内置 demo 场景生成器，一键生成多快照测试目录） |
+| **L4 交互式人工验证** | 无 ZFS 环境下直接运行完整 TUI、实测 `yazi` / `nvim -d` 终端切换与配色布局 | `lazyzfs --mock <demo_dir>`（内置 demo 场景生成器，一键生成多快照测试目录） |
 
 > **实机 ZFS 冒烟项（回到 ZFS 环境后 2 分钟核验）**：
 > 1. `findmnt` / `zfs list` 在嵌套子数据集（nested datasets）下的路径归属。
@@ -169,12 +169,12 @@ type Backend interface {
 
 ---
 
-## 7. Time Machine 模式（原生 Yazi 插件 + `ztui step`）
+## 7. Time Machine 模式（原生 Yazi 插件 + `lazyzfs step`）
 
 零 `tmux` 依赖、极低耦合的原生 Yazi 时间穿越体验：
-- **后端命令**（[internal/cli/cli.go](file:///home/dk/zfs-tui/internal/cli/cli.go)）：`ztui step <older|newer|live> [path]`，基于当前目录解析 ZFS 上下文并输出 `<target_dir>\t<label>\t<snap_name>\t<dataset>`（目标目录在旧快照不存在时自动回退至最近存在的父目录，且不触发自提权，响应 <30ms）。
+- **后端命令**（[internal/cli/cli.go](file:///home/dk/zfs-tui/internal/cli/cli.go)）：`lazyzfs step <older|newer|live> [path]`，基于当前目录解析 ZFS 上下文并输出 `<target_dir>\t<label>\t<snap_name>\t<dataset>`（目标目录在旧快照不存在时自动回退至最近存在的父目录，且不触发自提权，响应 <30ms）。
 - **Yazi 原生插件**（`~/.config/yazi/plugins/zfs-tm.yazi/main.lua`）：
   - `[` / `]`：原地向更早 / 更新快照穿越（`LIVE ↔ HEAD ↔ HEAD~1 ...`）
   - `g L`：一键回到 `LIVE` 对应目录
-  - `T`：临时隐藏 Yazi 唤起完整 `ztui --cwd-file`，选定时间点退出后 Yazi 自动 `cd` 过去
+  - `T`：临时隐藏 Yazi 唤起完整 `lazyzfs --cwd-file`，选定时间点退出后 Yazi 自动 `cd` 过去
   - **顶栏实时徽章**：通过纯 Lua 匹配 `/.zfs/snapshot/<snap>` 在 `Header.RIGHT` 实时展示 `⏱ @<snap>`，回到 LIVE 或走出 ZFS 自动隐藏，零性能开销。
