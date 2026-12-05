@@ -1062,3 +1062,56 @@ func TestTMSidebarInitialFileTarget(t *testing.T) {
 		t.Fatalf("expected initial tmHoveredName=main.go, got %q", app.tmHoveredName)
 	}
 }
+
+func TestTMSidebarQuitVsQuitCD(t *testing.T) {
+	tmp := t.TempDir()
+	liveProj := filepath.Join(tmp, "proj")
+	snap1Proj := filepath.Join(tmp, ".zfs", "snapshot", "20261205_120000", "proj")
+	for _, d := range []string{liveProj, snap1Proj} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	eng := newStubEngine()
+	eng.snaps[0].SnapPath = snap1Proj
+	tc := core.TargetContext{
+		Dataset:    "tank/home",
+		Mountpoint: tmp,
+		RelPath:    "/proj",
+		LivePath:   liveProj,
+		IsDir:      true,
+	}
+
+	// 1. Pressing 'q' in TM sidebar leaves CWDFile unwritten.
+	cwdFile1 := filepath.Join(tmp, "cwd1.out")
+	app1 := NewApp(eng, config.DefaultConfig(), tc)
+	app1.debounceDelay = 0
+	app1.SetCWDFile(cwdFile1)
+	app1.SetTMSidebar("42", "sock")
+	app1.tmEmitFn = func(ctx context.Context, clientID, targetDir string) error { return nil }
+	runCmd(app1, app1.loadSnapshotsCmd())
+	runCmd(app1, sendKey(app1, "j"))
+	sendKey(app1, "q")
+	if _, err := os.Stat(cwdFile1); !os.IsNotExist(err) {
+		t.Fatalf("expected 'q' in TM sidebar not to write cwdFile, stat err=%v", err)
+	}
+
+	// 2. Pressing 'Q' in TM sidebar writes active snapshot directory to CWDFile.
+	cwdFile2 := filepath.Join(tmp, "cwd2.out")
+	app2 := NewApp(eng, config.DefaultConfig(), tc)
+	app2.debounceDelay = 0
+	app2.SetCWDFile(cwdFile2)
+	app2.SetTMSidebar("42", "sock")
+	app2.tmEmitFn = func(ctx context.Context, clientID, targetDir string) error { return nil }
+	runCmd(app2, app2.loadSnapshotsCmd())
+	runCmd(app2, sendKey(app2, "j"))
+	sendKey(app2, "Q")
+	data, err := os.ReadFile(cwdFile2)
+	if err != nil {
+		t.Fatalf("expected 'Q' in TM sidebar to write cwdFile: %v", err)
+	}
+	if string(data) != snap1Proj {
+		t.Fatalf("cwdFile = %q, want %q", string(data), snap1Proj)
+	}
+}

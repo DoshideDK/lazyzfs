@@ -22,7 +22,7 @@ lz() {
 }
 
 # Time Machine mode (Timeline sidebar + embedded Yazi).
-# Leaves shell cwd unchanged by default; pass --cd or click [cd:off] in the sidebar to cd on exit.
+# Leaves shell cwd unchanged on 'q'; press 'Q' from either pane to exit and cd to the active directory.
 ztm() {
   local tmp target rc
   tmp="$(mktemp -t lazyzfs-tm-cwd.XXXXXX)" || return 1

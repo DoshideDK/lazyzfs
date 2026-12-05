@@ -43,7 +43,7 @@ make deploy HOST=truenas
 | 命令 | 说明 |
 | :--- | :--- |
 | `lz [path]` | 启动 TUI，退出时自动 `cd` 到选中的快照/目录 |
-| `ztm [--width PCT] [--cd] [path]` | 启动 Time Machine 模式（左侧时间轴 + 右侧嵌入式 Yazi）；默认退出不改 shell 目录，可点击右上 `[cd:off]` 按钮或传 `--cd` 启用退出跟随 |
+| `ztm [--width PCT] [path]` | 启动 Time Machine 模式（左侧时间轴 + 右侧嵌入式 Yazi）；`q` 退出不改 shell 目录，`Q` 退出并 `cd` 到当前目录 |
 | `zlog [path]` | 列出当前路径对应的 `HEAD` / `HEAD~N` 快照 |
 | `zdiff [-s HEAD~N] [path...]` | 对比快照与 Live 差异 |
 | `zhistory <file>` | 查看单文件去重变更历史 |
@@ -73,14 +73,13 @@ make deploy HOST=truenas
 ### 3. Time Machine 嵌入式 Yazi 模式（`lazyzfs tm` / `ztm`）
 
 ```bash
-lazyzfs tm [path]          # 默认左侧 28% 时间轴 + 右侧 72% 原生 Yazi（默认退出不改 shell 目录）
-lazyzfs tm --cd [path]     # 启动时即开启退出跟随（等价于点击侧边栏右上 [cd:off] 按钮）
+lazyzfs tm [path]          # 默认左侧 28% 时间轴 + 右侧 72% 原生 Yazi
 lazyzfs tm --width 24 .    # 自定义左侧时间轴宽度百分比（18-50）
 ```
 
 - **双向实时联动（精准到文件）**：通过 `ya sub cd,hover` 持续追踪右侧 Yazi 当前目录与光标停留的文件/子目录；切换快照时优先通过 `ya emit-to reveal` 精准保持光标在同一文件上（若该快照中文件不存在则安全降级至最近存在目录，切回有该文件的快照时自动恢复定位）；右侧 Yazi 钻进子目录时，左侧自动切换为该子目录的快照时间轴。
 - **任意窗格 `[` / `]` 快速穿越**：无论焦点在左侧时间轴还是右侧 Yazi，直接按 `[`（更旧快照）/ `]`（更新快照 / LIVE）即可原地穿越，无需切焦点。
-- **嵌套 tmux 零冲突**：内部使用独立 socket + `prefix None` + `status off` + `escape-time 0`，完全不拦截外层总控 `tmux` 的 prefix 和 `Alt+h/j/k/l`；使用 `F6`（或左侧按 `Tab`/`Enter`、鼠标点击）切换左右焦点，退出任意一侧自动关闭会话。
+- **嵌套 tmux 零冲突**：内部使用独立 socket + `prefix None` + `status off` + `escape-time 0`，完全不拦截外层总控 `tmux` 的 prefix 和 `Alt+h/j/k/l`；使用 `F6`（或左侧按 `Tab`/`Enter`、鼠标点击）切换左右焦点，按 `q` 退出不改 shell 目录，任意窗格按 `Q` 退出并 `cd` 到当前目录。
 
 ---
 

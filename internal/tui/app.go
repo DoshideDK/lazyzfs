@@ -89,7 +89,6 @@ type RunOptions struct {
 	TMSidebar    bool
 	TMYaziID     string
 	TMTmuxSocket string
-	TMFollowCWD  bool
 }
 
 type diffCacheKey struct {
@@ -220,8 +219,7 @@ type App struct {
 	tmSidebar           bool
 	tmYaziID            string
 	tmTmuxSocket        string
-	tmFollowCWD         bool // when true, write active dir to cwdFile so shell cds on exit (default false)
-	tmCursor            int  // 0 = LIVE, 1..N = visibleSnapshots()[idx-1]
+	tmCursor            int // 0 = LIVE, 1..N = visibleSnapshots()[idx-1]
 	tmLastEmittedPath   string
 	tmHoveredName       string // basename of currently hovered file/dir in Yazi for file-level reveal across snapshots
 	tmFallbackDir       string // dir emitted via fallback cd when target file/dir was missing in snapshot
@@ -312,14 +310,6 @@ func (a *App) SetTMSidebar(yaziID, tmuxSocket string) {
 	}
 }
 
-// SetTMFollowCWD configures whether exiting Time Machine mode writes the active directory to CWDFile.
-func (a *App) SetTMFollowCWD(follow bool) {
-	a.tmFollowCWD = follow
-	if a.tmSidebar {
-		a.syncTMCWDFile()
-	}
-}
-
 // Run launches the Bubble Tea program with alt-screen and optional mouse support.
 func Run(engine core.Engine, cfg *config.Config, tc core.TargetContext) error {
 	return RunWithOptions(engine, cfg, tc, "")
@@ -339,7 +329,6 @@ func RunWithConfig(engine core.Engine, cfg *config.Config, tc core.TargetContext
 	app.SetCWDFile(runOpts.CWDFile)
 	if runOpts.TMSidebar {
 		app.SetTMSidebar(runOpts.TMYaziID, runOpts.TMTmuxSocket)
-		app.SetTMFollowCWD(runOpts.TMFollowCWD)
 	}
 	opts := []tea.ProgramOption{tea.WithAltScreen()}
 	if cfg.UI.Mouse {
@@ -848,6 +837,13 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 	switch act {
 	// Global actions.
 	case config.ActionQuit:
+		if !a.tmSidebar {
+			a.writeCWDFile()
+		}
+		a.cancelAll()
+		return a, tea.Quit
+
+	case config.ActionQuitCD:
 		a.writeCWDFile()
 		a.cancelAll()
 		return a, tea.Quit
@@ -1876,10 +1872,6 @@ func (a *App) activeSnapshotDir() string {
 
 func (a *App) writeCWDFile() {
 	if a.cwdFile == "" {
-		return
-	}
-	if a.tmSidebar && !a.tmFollowCWD {
-		_ = os.WriteFile(a.cwdFile, nil, 0o600)
 		return
 	}
 	target := strings.TrimSpace(a.activeSnapshotDir())

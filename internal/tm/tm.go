@@ -30,7 +30,6 @@ type Options struct {
 	MockDir        string
 	SidebarPercent int
 	NoElevate      bool
-	FollowCWD      bool // When true, start with exit-cd enabled so shell cds to Yazi's final dir
 }
 
 // Run launches an isolated, status-bar-free, prefix-free tmux session containing:
@@ -97,8 +96,8 @@ func Run(opts Options) error {
 	}
 
 	sidebarArgs := BuildSidebarArgs(opts, selfBin, clientID, socketName)
-	// Do not pass --cwd-file to Yazi directly; the sidebar manages CWDFile according to the
-	// user's [cd:off]/[cd:on] toggle so exiting ztm leaves the parent shell's cwd unchanged by default.
+	// Do not pass --cwd-file to Yazi directly so pressing 'q' leaves the parent shell's cwd unchanged.
+	// Pressing 'Q' from either pane forwards to the sidebar, which writes CWDFile and exits.
 	yaziArgs := BuildYaziArgs(yaziBin, clientID, "", yaziTarget)
 
 	sidebarCmd := ShellJoin(sidebarArgs)
@@ -176,6 +175,8 @@ func BuildTmuxConf() string {
 		// [ / ] step to older / newer snapshot from either pane (even while browsing inside Yazi).
 		"bind-key -n [ send-keys -t tm:0.0 j",
 		"bind-key -n ] send-keys -t tm:0.0 k",
+		// Q quits Time Machine from either pane and writes the active directory to CWDFile (shell cds on exit).
+		"bind-key -n Q send-keys -t tm:0.0 Q",
 		// Enable passthrough on tmux >= 3.3 so Yazi Kitty/Sixel image previews & OSC52 pass through.
 		`if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough on'`,
 		// Exiting either pane cleanly closes the entire Time Machine session.
@@ -203,9 +204,6 @@ func BuildSidebarArgs(opts Options, selfBin, clientID, tmuxSocket string) []stri
 	}
 	if opts.CWDFile != "" {
 		args = append(args, "--cwd-file", opts.CWDFile)
-	}
-	if opts.FollowCWD {
-		args = append(args, "--tm-follow-cwd")
 	}
 	if opts.TargetPath != "" {
 		args = append(args, opts.TargetPath)

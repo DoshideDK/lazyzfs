@@ -117,11 +117,6 @@ func (a *App) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	// Time Machine sidebar mode.
 	if a.tmSidebar {
-		// Clickable [cd:off]/[cd:on] toggle button in the top header row.
-		if msg.Y == 0 && msg.Button == tea.MouseButtonLeft && msg.X >= a.tmCDButtonStartX() {
-			a.toggleTMFollowCWD()
-			return a, nil
-		}
 		if !layout.tmTimeline.contains(msg.X, msg.Y) {
 			return a, nil
 		}

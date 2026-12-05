@@ -23,6 +23,7 @@ type ActionID string
 const (
 	// Global
 	ActionQuit           ActionID = "global.quit"
+	ActionQuitCD         ActionID = "global.quit_cd"
 	ActionHelp           ActionID = "global.help"
 	ActionFocusNext      ActionID = "global.focus_next"
 	ActionFocusPrev      ActionID = "global.focus_prev"
@@ -99,6 +100,7 @@ type HelpEntry struct {
 var Registry = []ActionSpec{
 	// Global
 	{ActionQuit, ScopeGlobal, "quit", []string{"q", "ctrl+c"}, "quit", "Quit lazyzfs (or close modal)", 100},
+	{ActionQuitCD, ScopeGlobal, "quit_cd", []string{"Q"}, "quit+cd", "Quit and cd shell to active directory", 101},
 	{ActionHelp, ScopeGlobal, "help", []string{"?"}, "help", "Toggle keybinding help modal", 90},
 	{ActionFocusNext, ScopeGlobal, "focus_next", []string{"tab", "l", "right"}, "next pane", "Focus next panel", 80},
 	{ActionFocusPrev, ScopeGlobal, "focus_prev", []string{"shift+tab", "h", "left"}, "prev pane", "Focus previous panel", 81},

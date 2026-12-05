@@ -27,7 +27,8 @@ Lazygit 的快捷键虽然高效，但存在两个经典痛点：
 
 | ActionID | 默认按键 | 语义说明 |
 | :--- | :--- | :--- |
-| `global.quit` | `q`, `ctrl+c` | 退出 TUI（弹窗内优先关闭弹窗） |
+| `global.quit` | `q`, `ctrl+c` | 退出 TUI（弹窗内优先关闭弹窗；`ztm` 下不改 shell 目录） |
+| `global.quit_cd` | `Q` | 退出并 `cd` 到当前选中目录（`ztm` 左右窗格通用） |
 | `global.help` | `?` | 打开/关闭快捷键速查弹窗 |
 | `global.focus_next` | `tab`, `l`, `right` | 切换到下一个面板 |
 | `global.focus_prev` | `shift+tab`, `h`, `left` | 切换到上一个面板 |

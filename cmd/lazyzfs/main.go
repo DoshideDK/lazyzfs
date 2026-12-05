@@ -32,7 +32,6 @@ func main() {
 		tmSidebar          bool
 		tmYaziID           string
 		tmTmuxSocket       string
-		tmFollowCWD        bool
 	)
 
 	flag.StringVar(&configPath, "config", "", "Path to custom config.toml")
@@ -47,11 +46,10 @@ func main() {
 	flag.BoolVar(&tmSidebar, "tm-sidebar", false, "Internal: launch timeline sidebar synced with Yazi (used by `lazyzfs tm`)")
 	flag.StringVar(&tmYaziID, "tm-yazi-id", "", "Internal: Yazi client ID for DDS sync")
 	flag.StringVar(&tmTmuxSocket, "tm-tmux-socket", "", "Internal: ephemeral tmux socket name for pane focus")
-	flag.BoolVar(&tmFollowCWD, "tm-follow-cwd", false, "Internal: start TM sidebar with exit-cd enabled")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] [path]                               Launch interactive TUI (default: current directory)\n")
-		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] tm [--width PCT] [--cd] [path]       Launch Time Machine mode (Timeline + embedded Yazi)\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] tm [--width PCT] [path]              Launch Time Machine mode (Timeline + embedded Yazi)\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] log [path]                           List snapshots (HEAD~N) for path\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] history [--all] <file>               Show deduplicated version history for a file\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] diff [-s ref] [path ...]             Show colored diff against a snapshot\n")
@@ -157,7 +155,6 @@ func main() {
 		TMSidebar:    tmSidebar,
 		TMYaziID:     tmYaziID,
 		TMTmuxSocket: tmTmuxSocket,
-		TMFollowCWD:  tmFollowCWD,
 	}); err != nil {
 		fatal(err)
 	}
@@ -165,19 +162,16 @@ func main() {
 
 func runTMSubcommand(svc core.Engine, args []string, defaultTarget, configPath, cwdFile, mockDir, mockDemoDir string, noElevate bool) {
 	sidebarPct := tm.DefaultSidebarPercent
-	followCWD := false
 	var pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Println("Usage: lazyzfs tm [--width PCT] [--cd] [path]")
+			fmt.Println("Usage: lazyzfs tm [--width PCT] [path]")
 			fmt.Println("  Launch Time Machine mode with left snapshot timeline and right embedded Yazi.")
-			fmt.Println("  By default, exiting leaves your shell directory unchanged; pass --cd or click [cd:off] in the sidebar to follow Yazi's directory on exit.")
+			fmt.Println("  Exit: q leaves shell directory unchanged; Q exits and cds shell to active directory.")
 			fmt.Println("  Focus switch: F6 (or Tab/Enter from timeline, or mouse click).")
 			return
-		case a == "--cd":
-			followCWD = true
 		case a == "-w" || a == "--width":
 			if i+1 >= len(args) {
 				fatal(fmt.Errorf("%s requires a percentage (18-50)", a))
@@ -229,7 +223,6 @@ func runTMSubcommand(svc core.Engine, args []string, defaultTarget, configPath, 
 		MockDir:        effectiveMockDir,
 		SidebarPercent: sidebarPct,
 		NoElevate:      noElevate,
-		FollowCWD:      followCWD,
 	}); err != nil {
 		fatal(err)
 	}
