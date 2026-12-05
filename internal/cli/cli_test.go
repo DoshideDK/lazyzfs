@@ -422,3 +422,67 @@ func TestInitZshSubcommand(t *testing.T) {
 		t.Errorf("expected non-zero exit for unsupported shell")
 	}
 }
+
+
+func TestCLIStepNavigation(t *testing.T) {
+	dir := t.TempDir()
+	mb, err := backend.SeedDemo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := core.NewService(mb)
+	cfg := config.DefaultConfig()
+	srcLive := filepath.Join(dir, "src")
+
+	// LIVE -> newer is boundary (exit 3)
+	var out, errBuf bytes.Buffer
+	if code := Run(svc, cfg, []string{"step", "newer", srcLive}, "", &out, &errBuf); code != 3 {
+		t.Fatalf("expected exit 3 at LIVE newer, got %d (out=%q err=%q)", code, out.String(), errBuf.String())
+	}
+
+	// LIVE -> older goes to HEAD
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(svc, cfg, []string{"step", "older", srcLive}, "", &out, &errBuf); code != 0 {
+		t.Fatalf("step older from LIVE failed: %d (%s)", code, errBuf.String())
+	}
+	parts := strings.Split(strings.TrimSpace(out.String()), "\t")
+	if len(parts) != 4 || parts[1] != "HEAD" || parts[2] != "20261205_180000_cleanup" {
+		t.Fatalf("unexpected HEAD step output: %q", out.String())
+	}
+	headDir := parts[0]
+
+	// HEAD -> older goes to HEAD~1
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(svc, cfg, []string{"step", "older", headDir}, "", &out, &errBuf); code != 0 {
+		t.Fatalf("step older from HEAD failed: %d (%s)", code, errBuf.String())
+	}
+	parts = strings.Split(strings.TrimSpace(out.String()), "\t")
+	if len(parts) != 4 || parts[1] != "HEAD~1" || parts[2] != "20261205_140000_feat_a" {
+		t.Fatalf("unexpected HEAD~1 step output: %q", out.String())
+	}
+	head1Dir := parts[0]
+
+	// HEAD~1 -> live jumps straight back to live
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(svc, cfg, []string{"step", "live", head1Dir}, "", &out, &errBuf); code != 0 {
+		t.Fatalf("step live failed: %d (%s)", code, errBuf.String())
+	}
+	parts = strings.Split(strings.TrimSpace(out.String()), "\t")
+	if len(parts) != 4 || parts[0] != srcLive || parts[1] != "LIVE" {
+		t.Fatalf("unexpected live step output: %q", out.String())
+	}
+
+	// HEAD -> newer returns to LIVE
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(svc, cfg, []string{"step", "newer", headDir}, "", &out, &errBuf); code != 0 {
+		t.Fatalf("step newer from HEAD failed: %d (%s)", code, errBuf.String())
+	}
+	parts = strings.Split(strings.TrimSpace(out.String()), "\t")
+	if len(parts) != 4 || parts[0] != srcLive || parts[1] != "LIVE" {
+		t.Fatalf("unexpected newer->LIVE output: %q", out.String())
+	}
+}

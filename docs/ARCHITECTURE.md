@@ -169,15 +169,12 @@ type Backend interface {
 
 ---
 
-## 7. Time Machine 模式（`tmux` 分屏 + Yazi DDS 双向联动）
+## 7. Time Machine 模式（原生 Yazi 插件 + `ztui step`）
 
-通过 `ztui time-machine [path]`（zsh 别名 `ztm`）启动左右分屏工作区：
-- **左栏（~28%）**：`ztui --timeline-pane --yazi-id <CLIENT_ID>`（`LIVE` + `HEAD~N` 时间轴，支持 `c` 打快照、`r` 恢复当前目录、`q` 联动退出）。
-- **右栏（~72%）**：原生 `yazi --client-id <CLIENT_ID> <dir>`（100% 保留图片/PDF 预览、插件、鼠标与真彩色）。
-
-**双向实时同步（[internal/timemachine/dds.go](file:///home/dk/zfs-tui/internal/timemachine/dds.go)）**：
-1. **左 → 右**：时间轴移动光标（80ms 防抖）→ 调用 `ya emit-to <ID> cd <target>`（目录不存在时自动回退至快照内最近存在的父目录），并通过 `EchoFilter` 抑制回声。
-2. **右 → 左**：后台订阅 `ya sub cd`（过滤 `SenderID == <ID>`）→ 动态解析新路径：
-   - 切换子目录或跨 ZFS dataset → 自动切换左侧 dataset 并重过滤快照时间轴；
-   - 跑出 ZFS 区域（如 `/tmp`）→ 左侧展示 `Not on a ZFS dataset` 提示，逛回 ZFS 目录后自动恢复。
-3. **对称提权**：`tmux` 本身以当前用户执行以连接用户现有会话；启用 `auto_elevate` 且具备免密 sudo 时，左右两个 pane 对称通过 `sudo -n -E env HOME=... PATH=...` 启动，确保共享同一 Yazi DDS socket 且完整保留用户配置。
+零 `tmux` 依赖、极低耦合的原生 Yazi 时间穿越体验：
+- **后端命令**（[internal/cli/cli.go](file:///home/dk/zfs-tui/internal/cli/cli.go)）：`ztui step <older|newer|live> [path]`，基于当前目录解析 ZFS 上下文并输出 `<target_dir>\t<label>\t<snap_name>\t<dataset>`（目标目录在旧快照不存在时自动回退至最近存在的父目录，且不触发自提权，响应 <30ms）。
+- **Yazi 原生插件**（`~/.config/yazi/plugins/zfs-tm.yazi/main.lua`）：
+  - `[` / `]`：原地向更早 / 更新快照穿越（`LIVE ↔ HEAD ↔ HEAD~1 ...`）
+  - `g L`：一键回到 `LIVE` 对应目录
+  - `T`：临时隐藏 Yazi 唤起完整 `ztui --cwd-file`，选定时间点退出后 Yazi 自动 `cd` 过去
+  - **顶栏实时徽章**：通过纯 Lua 匹配 `/.zfs/snapshot/<snap>` 在 `Header.RIGHT` 实时展示 `⏱ @<snap>`，回到 LIVE 或走出 ZFS 自动隐藏，零性能开销。

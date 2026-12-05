@@ -21,9 +21,6 @@ zt() {
   return $rc
 }
 
-# Time Machine mode: tmux split with live snapshot Timeline (left) + native Yazi (right).
-alias ztm='command ztui time-machine'
-
 # Jump to <mountpoint>/.zfs/snapshot (or print with -p).
 zsnap() {
   local print_only=0

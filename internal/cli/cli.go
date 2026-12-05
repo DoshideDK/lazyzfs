@@ -20,7 +20,7 @@ import (
 // IsSubcommand reports whether arg is a recognized ztui CLI subcommand.
 func IsSubcommand(arg string) bool {
 	switch arg {
-	case "log", "history", "diff", "restore", "commit", "drop", "path", "complete-snaps", "init":
+	case "log", "history", "diff", "restore", "commit", "drop", "path", "step", "complete-snaps", "init":
 		return true
 	default:
 		return false
@@ -56,6 +56,8 @@ func Run(svc core.Engine, cfg *config.Config, args []string, defaultTarget strin
 		return runDrop(svc, rest, defaultTarget, stdout, stderr)
 	case "path":
 		return runPath(svc, rest, defaultTarget, stdout, stderr)
+	case "step":
+		return runStep(svc, rest, defaultTarget, stdout, stderr)
 	case "complete-snaps":
 		return runCompleteSnaps(svc, rest, defaultTarget, stdout, stderr)
 	case "init":
@@ -876,4 +878,110 @@ func dateFormat(cfg *config.Config) string {
 		return cfg.UI.DateFormat
 	}
 	return "2006-01-02 15:04"
+}
+
+
+// runStep implements `ztui step <older|newer|live> [path]` for native Yazi Time Machine navigation.
+// Output format (tab-separated): <target_dir>\t<label>\t<snap_name>\t<dataset>
+// Exit code 3 indicates a timeline boundary (already at LIVE or oldest snapshot).
+func runStep(svc core.Engine, args []string, defaultTarget string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprintln(stdout, "Usage: ztui step <older|newer|live> [path]")
+		if len(args) == 0 {
+			return 2
+		}
+		return 0
+	}
+
+	dir := strings.ToLower(args[0])
+	if dir != "older" && dir != "newer" && dir != "live" {
+		fmt.Fprintf(stderr, "Error: step direction must be older, newer, or live (got %q)\n", args[0])
+		return 2
+	}
+
+	target := resolveTargetPath(firstOrEmpty(args[1:]), defaultTarget)
+	tc, err := svc.ResolveContext(target)
+	if err != nil {
+		fmt.Fprintf(stderr, "Not on a ZFS dataset: %v\n", err)
+		return 1
+	}
+
+	if dir == "live" {
+		if tc.InitialSnap == "" {
+			fmt.Fprintln(stderr, "Already at LIVE")
+			return 3
+		}
+		liveDir := nearestExistingDir(tc.LivePath, tc.Mountpoint)
+		fmt.Fprintf(stdout, "%s\tLIVE\t\t%s\n", liveDir, tc.Dataset)
+		return 0
+	}
+
+	snaps, err := svc.ListFilteredSnapshots(context.Background(), tc)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	if len(snaps) == 0 {
+		fmt.Fprintf(stderr, "No snapshots found for %s\n", tc.Dataset)
+		return 3
+	}
+
+	// Current position: -1 = LIVE, 0 = HEAD, 1 = HEAD~1, ...
+	curIdx := -1
+	if tc.InitialSnap != "" {
+		for i, s := range snaps {
+			if s.Snapshot.Name == tc.InitialSnap {
+				curIdx = i
+				break
+			}
+		}
+	}
+
+	var nextIdx int
+	if dir == "older" {
+		nextIdx = curIdx + 1
+		if nextIdx >= len(snaps) {
+			fmt.Fprintln(stderr, "Already at oldest snapshot")
+			return 3
+		}
+	} else { // newer
+		if curIdx <= -1 {
+			fmt.Fprintln(stderr, "Already at LIVE")
+			return 3
+		}
+		nextIdx = curIdx - 1
+	}
+
+	if nextIdx == -1 {
+		liveDir := nearestExistingDir(tc.LivePath, tc.Mountpoint)
+		fmt.Fprintf(stdout, "%s\tLIVE\t\t%s\n", liveDir, tc.Dataset)
+		return 0
+	}
+
+	chosen := snaps[nextIdx]
+	snapRoot := filepath.Join(tc.Mountpoint, ".zfs", "snapshot", chosen.Snapshot.Name)
+	snapDir := nearestExistingDir(chosen.SnapPath, snapRoot)
+	fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", snapDir, chosen.Label, chosen.Snapshot.Name, tc.Dataset)
+	return 0
+}
+
+func nearestExistingDir(target, floor string) string {
+	cur := filepath.Clean(target)
+	floor = filepath.Clean(floor)
+	for {
+		if info, err := os.Stat(cur); err == nil {
+			if info.IsDir() {
+				return cur
+			}
+			return filepath.Dir(cur)
+		}
+		if cur == floor || len(cur) <= len(floor) {
+			return floor
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return floor
+		}
+		cur = parent
+	}
 }
