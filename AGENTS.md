@@ -1,8 +1,8 @@
-# AGENTS.md — zfs-tui 开发规范与并行协作契约
+# AGENTS.md — lazyzfs 开发规范与并行协作契约
 
 ## 1. 项目概览
 
-`zfs-tui` 是面向 **TrueNAS SCALE (Linux amd64)** 等 OpenZFS 环境的终端交互工具（Go + Bubble Tea），将 ZFS 快照能力下沉到文件/目录粒度。
+`lazyzfs` 是面向 **TrueNAS SCALE (Linux amd64)** 等 OpenZFS 环境的终端交互工具（Go + Bubble Tea），将 ZFS 快照能力下沉到文件/目录粒度。
 
 核心文档：
 - `docs/ARCHITECTURE.md` — 架构与无 ZFS 沙盒测试策略

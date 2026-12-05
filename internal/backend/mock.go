@@ -288,7 +288,7 @@ func SeedDemo(dir string) (*MockBackend, error) {
 	if err := mustWrite("src/main.go", "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hello v3 live\")\n\tfmt.Println(\"added feature A\")\n\tfmt.Println(\"uncommitted live change\")\n}\n"); err != nil {
 		return nil, err
 	}
-	if err := mustWrite("notes.md", "TODO: test zfs-tui restore!\n"); err != nil {
+	if err := mustWrite("notes.md", "TODO: test lazyzfs restore!\n"); err != nil {
 		return nil, err
 	}
 

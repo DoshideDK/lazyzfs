@@ -6,14 +6,14 @@ Lazygit 的快捷键虽然高效，但存在两个经典痛点：
 1. 按键与具体逻辑耦合较紧，部分按键散落硬编码，用户改键容易漏改或冲突。
 2. 快捷键缺乏统一语义分组，记忆成本高，且底部提示栏经常与实际自定义配置脱节。
 
-`zfs-tui` 从第一天起贯彻以下 4 条原则：
+`lazyzfs` 从第一天起贯彻以下 4 条原则：
 
 1. **Action 与 Key 彻底解耦**：业务代码永远不判断 `"r"` 或 `"ctrl+d"`，只响应语义化的 `ActionID`（如 `action.Restore`、`action.OpenExplorer`）。
 2. **Scope（作用域）分层**：区分 `global`（全局）、`snapshots`（快照面板）、`files`（文件面板）、`preview`（预览面板）、`history`（单文件历史视图）、`modal`（弹窗）。同键在不同 Scope 下互不冲突，同 Scope 内若冲突则在启动时给出明确告警。
 3. **单一数据源（Single Source of Truth）**：
    - 底部状态栏的快捷键提示、按 `?` 弹出的快捷键速查表，**全部由解析后的 Keymap 动态生成**，零硬编码。
 4. **完全可配置 & 局部覆盖**：
-   - 配置文件位于 `$XDG_CONFIG_HOME/zfs-tui/config.toml`（默认 `~/.config/zfs-tui/config.toml`）。
+   - 配置文件位于 `$XDG_CONFIG_HOME/lazyzfs/config.toml`（默认 `~/.config/lazyzfs/config.toml`）。
    - 用户只需覆盖想改的几个键，未配置的键自动继承默认值；设为 `[]` 可显式禁用某个快捷键。
    - 支持单键绑定多个别名（如 `["j", "down"]`）以及多键序列（如 `["g g"]` 跳到顶部）。
 
@@ -86,7 +86,7 @@ Lazygit 的快捷键虽然高效，但存在两个经典痛点：
 
 ## 3. TOML 配置文件示例
 
-`~/.config/zfs-tui/config.toml`：
+`~/.config/lazyzfs/config.toml`：
 
 ```toml
 [tools]
@@ -135,5 +135,5 @@ open_difftool = ["e", "m"]
 4. **配置导出命令**：
    提供 `lazyzfs --print-default-config`，用户可直接重定向生成带注释的完整配置模板：
    ```bash
-   lazyzfs --print-default-config > ~/.config/zfs-tui/config.toml
+   lazyzfs --print-default-config > ~/.config/lazyzfs/config.toml
    ```

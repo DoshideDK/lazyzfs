@@ -95,10 +95,10 @@ type HelpEntry struct {
 	Priority  int
 }
 
-// Registry contains every supported action in zfs-tui.
+// Registry contains every supported action in lazyzfs.
 var Registry = []ActionSpec{
 	// Global
-	{ActionQuit, ScopeGlobal, "quit", []string{"q", "ctrl+c"}, "quit", "Quit zfs-tui (or close modal)", 100},
+	{ActionQuit, ScopeGlobal, "quit", []string{"q", "ctrl+c"}, "quit", "Quit lazyzfs (or close modal)", 100},
 	{ActionHelp, ScopeGlobal, "help", []string{"?"}, "help", "Toggle keybinding help modal", 90},
 	{ActionFocusNext, ScopeGlobal, "focus_next", []string{"tab", "l", "right"}, "next pane", "Focus next panel", 80},
 	{ActionFocusPrev, ScopeGlobal, "focus_prev", []string{"shift+tab", "h", "left"}, "prev pane", "Focus previous panel", 81},

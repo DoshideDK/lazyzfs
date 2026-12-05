@@ -10,7 +10,7 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// ToolsConfig defines external CLI tools invoked by zfs-tui.
+// ToolsConfig defines external CLI tools invoked by lazyzfs.
 type ToolsConfig struct {
 	Explorer     []string `toml:"explorer"`
 	Difftool     []string `toml:"difftool"`

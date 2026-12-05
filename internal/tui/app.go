@@ -79,7 +79,7 @@ type treeEntry struct {
 	IsParent bool
 }
 
-// App is the top-level Bubble Tea model for zfs-tui.
+// App is the top-level Bubble Tea model for lazyzfs.
 type App struct {
 	engine core.Engine
 	cfg    *config.Config

@@ -1,8 +1,8 @@
-# zfs-tui 架构设计文档
+# lazyzfs 架构设计文档
 
 ## 1. 项目定位
 
-`zfs-tui` 是一个面向 ZFS 快照的终端交互工具（Go + Bubble Tea），核心理念是将 ZFS 原生数据集级快照的能力，通过 `rsync`、元数据 `lstat` 与差异对比，下沉到**文件/目录粒度**，融合：
+`lazyzfs` 是一个面向 ZFS 快照的终端交互工具（Go + Bubble Tea），核心理念是将 ZFS 原生数据集级快照的能力，通过 `rsync`、元数据 `lstat` 与差异对比，下沉到**文件/目录粒度**，融合：
 
 - **Lazygit 范式**：多面板协作、双快照/Live 对比、安全恢复弹窗、快捷键驱动。
 - **Time Machine / GitHub History 范式**：按路径过滤的 `HEAD~N` 时间线、单文件真实变更历史（自动折叠未改动快照）。
@@ -28,7 +28,7 @@
 Core 逻辑与 TUI 完全解耦，确保同一套核心能力既可驱动 TUI，也可复用于子命令和自动化测试。
 
 ```text
-zfs-tui/
+lazyzfs/
 ├── cmd/lazyzfs/
 │   └── main.go                 # CLI 入口（支持路径参数、--mock 沙盒模式、--config）
 ├── internal/
@@ -172,7 +172,7 @@ type Backend interface {
 ## 7. Time Machine 模式（原生 Yazi 插件 + `lazyzfs step`）
 
 零 `tmux` 依赖、极低耦合的原生 Yazi 时间穿越体验：
-- **后端命令**（[internal/cli/cli.go](file:///home/dk/zfs-tui/internal/cli/cli.go)）：`lazyzfs step <older|newer|live> [path]`，基于当前目录解析 ZFS 上下文并输出 `<target_dir>\t<label>\t<snap_name>\t<dataset>`（目标目录在旧快照不存在时自动回退至最近存在的父目录，且不触发自提权，响应 <30ms）。
+- **后端命令**（[internal/cli/cli.go](file:///home/dk/lazyzfs/internal/cli/cli.go)）：`lazyzfs step <older|newer|live> [path]`，基于当前目录解析 ZFS 上下文并输出 `<target_dir>\t<label>\t<snap_name>\t<dataset>`（目标目录在旧快照不存在时自动回退至最近存在的父目录，且不触发自提权，响应 <30ms）。
 - **Yazi 原生插件**（`~/.config/yazi/plugins/zfs-tm.yazi/main.lua`）：
   - `[` / `]`：原地向更早 / 更新快照穿越（`LIVE ↔ HEAD ↔ HEAD~1 ...`）
   - `g L`：一键回到 `LIVE` 对应目录
