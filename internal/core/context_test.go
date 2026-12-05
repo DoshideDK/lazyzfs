@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
 
 func TestCleanRelPath(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
 
 func TestDiffDirectory_FastAndFallback(t *testing.T) {

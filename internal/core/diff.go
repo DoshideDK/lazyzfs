@@ -14,7 +14,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 	"github.com/pmezard/go-difflib/difflib"
 )
 

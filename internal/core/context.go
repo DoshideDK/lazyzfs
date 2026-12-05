@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
 
 // CleanRelPath normalizes a dataset-relative path:

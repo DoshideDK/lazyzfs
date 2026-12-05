@@ -12,9 +12,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/dk/zfs-tui/internal/backend"
-	"github.com/dk/zfs-tui/internal/config"
-	"github.com/dk/zfs-tui/internal/core"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/config"
+	"github.com/DoshideDK/lazyzfs/internal/core"
 )
 
 // IsSubcommand reports whether arg is a recognized lazyzfs CLI subcommand.

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
 
 func requireRsync(t *testing.T) {

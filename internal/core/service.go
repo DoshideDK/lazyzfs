@@ -3,7 +3,7 @@ package core
 import (
 	"context"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
 
 // Service implements Engine by composing Backend with the core context, history, diff, and restore engines.

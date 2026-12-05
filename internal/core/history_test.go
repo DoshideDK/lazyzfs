@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
 
 func TestFileHistoryDeduplication(t *testing.T) {

@@ -7,11 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/dk/zfs-tui/internal/backend"
-	"github.com/dk/zfs-tui/internal/cli"
-	"github.com/dk/zfs-tui/internal/config"
-	"github.com/dk/zfs-tui/internal/core"
-	"github.com/dk/zfs-tui/internal/tui"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/cli"
+	"github.com/DoshideDK/lazyzfs/internal/config"
+	"github.com/DoshideDK/lazyzfs/internal/core"
+	"github.com/DoshideDK/lazyzfs/internal/tui"
 )
 
 const version = "0.4.0"

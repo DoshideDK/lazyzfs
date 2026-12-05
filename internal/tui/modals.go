@@ -12,8 +12,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/dk/zfs-tui/internal/config"
-	"github.com/dk/zfs-tui/internal/core"
+	"github.com/DoshideDK/lazyzfs/internal/config"
+	"github.com/DoshideDK/lazyzfs/internal/core"
 )
 
 // textInput is a lightweight single-line input widget without external clipboard dependencies.

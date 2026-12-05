@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
 
 // TargetContext represents a normalized live + snapshot location on a ZFS dataset.

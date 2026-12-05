@@ -6,7 +6,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
 
 type statSample struct {

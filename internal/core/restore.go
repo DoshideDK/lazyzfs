@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
 )
 
 const defaultPreRestorePrefix = "pre-restore_"

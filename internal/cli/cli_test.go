@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dk/zfs-tui/internal/backend"
-	"github.com/dk/zfs-tui/internal/config"
-	"github.com/dk/zfs-tui/internal/core"
+	"github.com/DoshideDK/lazyzfs/internal/backend"
+	"github.com/DoshideDK/lazyzfs/internal/config"
+	"github.com/DoshideDK/lazyzfs/internal/core"
 )
 
 func setupDemo(t *testing.T) (*backend.MockBackend, *core.Service, *config.Config) {

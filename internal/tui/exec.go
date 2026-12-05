@@ -9,8 +9,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/dk/zfs-tui/internal/config"
-	"github.com/dk/zfs-tui/internal/core"
+	"github.com/DoshideDK/lazyzfs/internal/config"
+	"github.com/DoshideDK/lazyzfs/internal/core"
 )
 
 // TemplateData provides variables available to external tool command templates.

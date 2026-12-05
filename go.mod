@@ -1,4 +1,4 @@
-module github.com/dk/zfs-tui
+module github.com/DoshideDK/lazyzfs
 
 go 1.27.4
 
