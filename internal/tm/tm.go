@@ -169,6 +169,9 @@ func BuildTmuxConf() string {
 		`set -g pane-active-border-style "fg=colour39"`,
 		// F6 switches focus between left Timeline and right Yazi without colliding with Alt+hjkl or outer prefix.
 		"bind-key -n F6 select-pane -t :.+",
+		// [ / ] step to older / newer snapshot from either pane (even while browsing inside Yazi).
+		"bind-key -n [ send-keys -t tm:0.0 j",
+		"bind-key -n ] send-keys -t tm:0.0 k",
 		// Enable passthrough on tmux >= 3.3 so Yazi Kitty/Sixel image previews & OSC52 pass through.
 		`if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough on'`,
 		// Exiting either pane cleanly closes the entire Time Machine session.

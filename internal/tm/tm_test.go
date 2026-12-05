@@ -16,6 +16,8 @@ func TestBuildTmuxConfDisablesPrefixAndAvoidsAltHJKL(t *testing.T) {
 		"set -sg escape-time 0",
 		"set -g mouse on",
 		"bind-key -n F6 select-pane -t :.+",
+		"bind-key -n [ send-keys -t tm:0.0 j",
+		"bind-key -n ] send-keys -t tm:0.0 k",
 		`set-hook -g pane-exited "kill-server"`,
 	} {
 		if !strings.Contains(conf, want) {

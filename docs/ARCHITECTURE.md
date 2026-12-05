@@ -170,20 +170,10 @@ type Backend interface {
 
 ---
 
-## 7. Time Machine 模式（嵌入式 Yazi `lazyzfs tm` + 原生 Yazi 插件）
+## 7. Time Machine 模式（嵌入式 Yazi `lazyzfs tm`）
 
-### 7.1 嵌入式 Yazi 分屏编排（`lazyzfs tm` / `internal/tm`）
-- **无感匿名 `tmux` 布局**：创建独立 socket（`tmux -L lazyzfs-tm-<pid>`）与临时配置（`prefix None`、`unbind-key -a`、`status off`、`escape-time 0`、`allow-passthrough on`、`set-hook -g pane-exited "kill-server"`），完全不干扰外层总控 `tmux` 及 `Alt+hjkl`，`F6` / 左侧 `Tab`/`Enter` / 鼠标切换左右焦点。
+- **无感匿名 `tmux` 布局**（[internal/tm/tm.go](file:///home/dk/lazyzfs/internal/tm/tm.go)）：创建独立 socket（`tmux -L lazyzfs-tm-<pid>`）与临时配置（`prefix None`、`unbind-key -a`、`status off`、`escape-time 0`、`allow-passthrough on`、`set-hook -g pane-exited "kill-server"`），完全不干扰外层总控 `tmux` 及 `Alt+hjkl`；左右任意窗格按 `[` / `]` 直接驱动左侧时间轴向更旧/更新快照穿越，`F6` / 左侧 `Tab`/`Enter` / 鼠标切换左右焦点。
 - **双向实时联动（零侵入用户 Yazi 配置）**：
   - **左 → 右**：左侧 `lazyzfs --tm-sidebar`（[internal/tui/tm_sidebar.go](file:///home/dk/lazyzfs/internal/tui/tm_sidebar.go)）以普通用户运行（`--no-elevate` + `zfs_sudo="auto"`），光标切换快照时防抖触发 `ya emit-to <client-id> cd <snap_dir>`，右侧原生 Yazi 毫秒级原地穿越。
   - **右 → 左**：后台监听 `ya sub cd` 过滤对应 `<client-id>` 的事件（带回显去重防循环），右侧钻进子目录时左侧自动同步时间轴。
-
-### 7.2 原生 Yazi 插件 + `lazyzfs step`
-
-零 `tmux` 依赖、极低耦合的原生 Yazi 时间穿越体验：
-- **后端命令**（[internal/cli/cli.go](file:///home/dk/lazyzfs/internal/cli/cli.go)）：`lazyzfs step <older|newer|live> [path]`，基于当前目录解析 ZFS 上下文并输出 `<target_dir>\t<label>\t<snap_name>\t<dataset>`（目标目录在旧快照不存在时自动回退至最近存在的父目录，且不触发自提权，响应 <30ms）。
-- **Yazi 原生插件**（`~/.config/yazi/plugins/zfs-tm.yazi/main.lua`）：
-  - `[` / `]`：原地向更早 / 更新快照穿越（`LIVE ↔ HEAD ↔ HEAD~1 ...`）
-  - `g L`：一键回到 `LIVE` 对应目录
-  - `T`：临时隐藏 Yazi 唤起完整 `lazyzfs --cwd-file`，选定时间点退出后 Yazi 自动 `cd` 过去
-  - **顶栏实时徽章**：通过纯 Lua 匹配 `/.zfs/snapshot/<snap>` 在 `Header.RIGHT` 实时展示 `⏱ @<snap>`，回到 LIVE 或走出 ZFS 自动隐藏，零性能开销。
+- **CLI 步进接口**：`lazyzfs step [--all] <older|newer|live> [path]`（[internal/cli/cli.go](file:///home/dk/lazyzfs/internal/cli/cli.go)）保留供脚本与自动化调用。

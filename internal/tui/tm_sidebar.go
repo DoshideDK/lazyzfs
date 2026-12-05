@@ -361,6 +361,7 @@ func (a *App) renderTMHelpBar() string {
 		return true
 	}
 
+	addSeg("[/]", "older/newer")
 	addSeg("F6/Tab", "yazi")
 	for _, item := range items {
 		if len(item.Keys) == 0 {

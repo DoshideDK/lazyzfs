@@ -8,8 +8,7 @@
 - **任意对比与安全恢复**：支持 `快照 ↔ LIVE`、`快照 A ↔ 快照 B`（`space` 固定基准）；恢复支持 `Soft` / `Hard`（`--delete`）、`Dry-Run` 预览、恢复前自动创建 `@pre-restore_*` 安全快照。
 - **外部工具无缝接力**：一键唤起 `yazi` 浏览快照目录、`nvim -d` 交互合并、`$SHELL` 进入快照子会话。
 - **全套 CLI + Zsh 补全**：一条 `eval "$(lazyzfs init zsh)"` 获得 `lz`、`ztm`、`zr`、`zcommit`、`zdrop`、`zlog`、`zdiff`、`zwd`/`zs`、`zl` 及 `HEAD~N` 补全。
-- **Time Machine 嵌入式 Yazi 模式（`lazyzfs tm` / `ztm`）**：左栏极简快照时间轴 + 右栏原生满血 `yazi`（支持图片预览/插件），通过 Yazi DDS (`ya emit-to` / `ya sub cd`) 双向实时联动；独立匿名 `tmux` 会话（禁用 prefix、隐藏状态栏、不抢占外层 `tmux` 和 `Alt+hjkl`），`F6` / `Tab` / 鼠标切焦点。
-- **Yazi 原生 Time Machine 插件**：配合 `lazyzfs step` 与 Yazi 插件，在原生 Yazi 里按 `[` / `]` 原地穿越目录历史快照、`T` 弹出完整选择器。
+- **Time Machine 嵌入式 Yazi 模式（`lazyzfs tm` / `ztm`）**：左栏极简快照时间轴 + 右栏原生满血 `yazi`（支持图片预览/插件），通过 Yazi DDS (`ya emit-to` / `ya sub cd`) 双向实时联动；独立匿名 `tmux` 会话（禁用 prefix、隐藏状态栏、不抢占外层 `tmux` 和 `Alt+hjkl`），左右任意窗格均可直接按 `[` / `]` 步进更旧/更新快照，`F6` / `Tab` / 鼠标切焦点。
 - **零硬编码可配置**：所有快捷键、外部工具、提权策略均通过 `~/.config/lazyzfs/config.toml` 自定义。
 
 ---
@@ -78,14 +77,8 @@ lazyzfs tm --width 24 .    # 自定义左侧时间轴宽度百分比（18-50）
 ```
 
 - **双向实时联动**：左侧 `j`/`k` 切换 `LIVE` 与历史快照，右侧 Yazi 通过 `ya emit-to` 毫秒级原地穿越；右侧 Yazi 钻进子目录时，左侧通过 `ya sub cd` 自动切换为该子目录的快照时间轴。
+- **任意窗格 `[` / `]` 快速穿越**：无论焦点在左侧时间轴还是右侧 Yazi，直接按 `[`（更旧快照）/ `]`（更新快照 / LIVE）即可原地穿越，无需切焦点。
 - **嵌套 tmux 零冲突**：内部使用独立 socket + `prefix None` + `status off` + `escape-time 0`，完全不拦截外层总控 `tmux` 的 prefix 和 `Alt+h/j/k/l`；使用 `F6`（或左侧按 `Tab`/`Enter`、鼠标点击）切换左右焦点，退出任意一侧自动关闭会话。
-
-### 4. Yazi 原生 Time Machine 插件
-
-配合 `lazyzfs step <older|newer|live> [path]`（默认按当前目录递归去重）：
-- `[` / `]`：在 Yazi 中向更早 / 更新的有效快照穿越（顶栏右上角自动显示 `⏱ @<snap>`）
-- `g L`：一键回到 `LIVE` 对应目录
-- `T`：临时弹出完整 `lazyzfs`，选好时间点退出后 Yazi 自动跳转过去
 
 ---
 
