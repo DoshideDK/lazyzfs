@@ -21,7 +21,8 @@ lz() {
   return $rc
 }
 
-# Time Machine mode (Timeline sidebar + embedded Yazi) that cds into the final directory on exit.
+# Time Machine mode (Timeline sidebar + embedded Yazi).
+# Leaves shell cwd unchanged by default; pass --cd or click [cd:off] in the sidebar to cd on exit.
 ztm() {
   local tmp target rc
   tmp="$(mktemp -t lazyzfs-tm-cwd.XXXXXX)" || return 1

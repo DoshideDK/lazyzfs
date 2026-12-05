@@ -43,7 +43,7 @@ make deploy HOST=truenas
 | 命令 | 说明 |
 | :--- | :--- |
 | `lz [path]` | 启动 TUI，退出时自动 `cd` 到选中的快照/目录 |
-| `ztm [--width PCT] [path]` | 启动 Time Machine 模式（左侧时间轴 + 右侧嵌入式 Yazi），退出自动 `cd` |
+| `ztm [--width PCT] [--cd] [path]` | 启动 Time Machine 模式（左侧时间轴 + 右侧嵌入式 Yazi）；默认退出不改 shell 目录，可点击右上 `[cd:off]` 按钮或传 `--cd` 启用退出跟随 |
 | `zlog [path]` | 列出当前路径对应的 `HEAD` / `HEAD~N` 快照 |
 | `zdiff [-s HEAD~N] [path...]` | 对比快照与 Live 差异 |
 | `zhistory <file>` | 查看单文件去重变更历史 |
@@ -73,7 +73,8 @@ make deploy HOST=truenas
 ### 3. Time Machine 嵌入式 Yazi 模式（`lazyzfs tm` / `ztm`）
 
 ```bash
-lazyzfs tm [path]          # 默认左侧 28% 时间轴 + 右侧 72% 原生 Yazi
+lazyzfs tm [path]          # 默认左侧 28% 时间轴 + 右侧 72% 原生 Yazi（默认退出不改 shell 目录）
+lazyzfs tm --cd [path]     # 启动时即开启退出跟随（等价于点击侧边栏右上 [cd:off] 按钮）
 lazyzfs tm --width 24 .    # 自定义左侧时间轴宽度百分比（18-50）
 ```
 

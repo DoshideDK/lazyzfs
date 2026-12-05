@@ -30,6 +30,7 @@ type Options struct {
 	MockDir        string
 	SidebarPercent int
 	NoElevate      bool
+	FollowCWD      bool // When true, start with exit-cd enabled so shell cds to Yazi's final dir
 }
 
 // Run launches an isolated, status-bar-free, prefix-free tmux session containing:
@@ -96,7 +97,9 @@ func Run(opts Options) error {
 	}
 
 	sidebarArgs := BuildSidebarArgs(opts, selfBin, clientID, socketName)
-	yaziArgs := BuildYaziArgs(yaziBin, clientID, opts.CWDFile, yaziTarget)
+	// Do not pass --cwd-file to Yazi directly; the sidebar manages CWDFile according to the
+	// user's [cd:off]/[cd:on] toggle so exiting ztm leaves the parent shell's cwd unchanged by default.
+	yaziArgs := BuildYaziArgs(yaziBin, clientID, "", yaziTarget)
 
 	sidebarCmd := ShellJoin(sidebarArgs)
 	yaziCmd := ShellJoin(yaziArgs)
@@ -200,6 +203,9 @@ func BuildSidebarArgs(opts Options, selfBin, clientID, tmuxSocket string) []stri
 	}
 	if opts.CWDFile != "" {
 		args = append(args, "--cwd-file", opts.CWDFile)
+	}
+	if opts.FollowCWD {
+		args = append(args, "--tm-follow-cwd")
 	}
 	if opts.TargetPath != "" {
 		args = append(args, opts.TargetPath)

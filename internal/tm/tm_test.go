@@ -144,6 +144,7 @@ func TestBuildSidebarAndYaziArgs(t *testing.T) {
 		ConfigPath: "/home/dk/.config/lazyzfs/config.toml",
 		CWDFile:    "/tmp/cwd.out",
 		MockDir:    "/tmp/mock",
+		FollowCWD:  true,
 	}
 	gotSidebar := BuildSidebarArgs(opts, "/usr/local/bin/lazyzfs", "4242", "lazyzfs-tm-1")
 	wantSidebar := []string{
@@ -155,6 +156,7 @@ func TestBuildSidebarAndYaziArgs(t *testing.T) {
 		"--config", "/home/dk/.config/lazyzfs/config.toml",
 		"--mock", "/tmp/mock",
 		"--cwd-file", "/tmp/cwd.out",
+		"--tm-follow-cwd",
 		"/mnt/tank/my proj",
 	}
 	if !reflect.DeepEqual(gotSidebar, wantSidebar) {

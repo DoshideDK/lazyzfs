@@ -95,6 +95,7 @@ func (a *App) onTMSnapshotsLoaded() tea.Cmd {
 			cmds = append(cmds, a.loadChangedSnapsCmd())
 		}
 	}
+	a.syncTMCWDFile()
 	return tea.Batch(cmds...)
 }
 
@@ -149,6 +150,7 @@ func (a *App) emitSelectedTMDirCmd() tea.Cmd {
 
 	cleanTarget := filepath.Clean(targetDir)
 	a.tmLastEmittedPath = cleanTarget
+	a.syncTMCWDFile()
 	if isFallback {
 		a.tmFallbackDir = cleanTarget
 		a.tmFallbackAutoHover = ""
@@ -243,6 +245,7 @@ func (a *App) handleTMYaziEvent(ev tm.YaziEvent) tea.Cmd {
 	case tm.YaziEventHover:
 		a.processTMYaziHover(ev.URL)
 	}
+	a.syncTMCWDFile()
 	return tea.Batch(cmds...)
 }
 
@@ -272,6 +275,7 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 		a.tmHoveredName = ""
 		a.tmFallbackDir = ""
 		a.tmFallbackAutoHover = ""
+		a.syncTMCWDFile()
 		a.statusMsg = fmt.Sprintf("Synced: %s", displayRelOrRoot(newTC.RelPath))
 		return a.loadSnapshotsCmd()
 	}
@@ -287,6 +291,7 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 			}
 		}
 	}
+	a.syncTMCWDFile()
 	return nil
 }
 
@@ -366,18 +371,73 @@ func nearestExistingDir(target, floor string) string {
 	}
 }
 
+func (a *App) syncTMCWDFile() {
+	if a.cwdFile == "" {
+		return
+	}
+	if !a.tmFollowCWD {
+		_ = os.WriteFile(a.cwdFile, nil, 0o600)
+		return
+	}
+	target := strings.TrimSpace(a.tmSelectedDir())
+	if target == "" {
+		return
+	}
+	_ = os.WriteFile(a.cwdFile, []byte(target), 0o600)
+}
+
+func (a *App) toggleTMFollowCWD() {
+	a.tmFollowCWD = !a.tmFollowCWD
+	a.syncTMCWDFile()
+	if a.tmFollowCWD {
+		a.statusMsg = "Exit cd: ON (shell will cd to Yazi dir)"
+	} else {
+		a.statusMsg = "Exit cd: OFF (shell stays in original dir)"
+	}
+}
+
+func (a *App) tmCDButtonText() string {
+	if a.tmFollowCWD {
+		return "[cd:on]"
+	}
+	return "[cd:off]"
+}
+
+func (a *App) tmCDButtonStartX() int {
+	btnW := len(a.tmCDButtonText())
+	// Header has 1-col right padding; allow clicking from 1 col left of button to right edge.
+	return maxInt(a.width-btnW-2, 0)
+}
+
 func (a *App) renderTMHeader() string {
 	rel := displayRelOrRoot(a.tc.RelPath)
 	curLabel := "LIVE"
 	if snap, ok := a.selectedSnapshot(); ok {
 		curLabel = snap.Label
 	}
-	title := fmt.Sprintf("%s %s %s",
+	btnText := a.tmCDButtonText()
+	var btnRendered string
+	if a.tmFollowCWD {
+		btnRendered = badgeAddedStyle.Render(btnText)
+	} else {
+		btnRendered = dimStyle.Render(btnText)
+	}
+
+	prefix := fmt.Sprintf("%s %s",
 		headerTitleStyle.Render("⏱ TM"),
 		headerCompareStyle.Render(curLabel),
-		dimStyle.Render(truncateText(rel, maxInt(a.width-lipgloss.Width(curLabel)-8, 6))),
 	)
-	return headerBarStyle.Width(a.width).Render(title)
+	innerW := maxInt(a.width-2, 10) // headerBarStyle has Padding(0, 1)
+	btnW := lipgloss.Width(btnRendered)
+	prefixW := lipgloss.Width(prefix)
+	relMax := innerW - prefixW - btnW - 2
+	left := prefix
+	if relMax >= 4 {
+		left += " " + dimStyle.Render(truncateText(rel, relMax))
+	}
+	gap := maxInt(innerW-lipgloss.Width(left)-btnW, 1)
+	row := left + strings.Repeat(" ", gap) + btnRendered
+	return headerBarStyle.Width(a.width).Render(row)
 }
 
 func (a *App) renderTMSidebarPane(width, height int) string {
