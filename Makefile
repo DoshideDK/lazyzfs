@@ -1,4 +1,4 @@
-BINARY := ztui
+BINARY := lazyzfs
 BIN_DIR := bin
 PKG := ./cmd/ztui
 LDFLAGS := -s -w

@@ -7,16 +7,17 @@ import (
 )
 
 const (
-	envNoElevate = "ZTUI_NO_ELEVATE"
-	envElevated  = "ZTUI_ELEVATED"
+	envNoElevate       = "LAZYZFS_NO_ELEVATE"
+	envLegacyNoElevate = "ZTUI_NO_ELEVATE"
+	envElevated        = "LAZYZFS_ELEVATED"
 )
 
-// shouldAttemptElevate decides whether ztui should silently re-exec itself via passwordless sudo.
+// shouldAttemptElevate decides whether lazyzfs should silently re-exec itself via passwordless sudo.
 func shouldAttemptElevate(autoElevate, noElevateFlag, isMock bool, subcmd string, euid int, getenv func(string) string) bool {
 	if !autoElevate || noElevateFlag || isMock || euid == 0 {
 		return false
 	}
-	if getenv(envNoElevate) == "1" || getenv(envElevated) == "1" {
+	if getenv(envNoElevate) == "1" || getenv(envLegacyNoElevate) == "1" || getenv(envElevated) == "1" {
 		return false
 	}
 	// Skip elevation for lightweight read-only shell/Yazi helpers so they stay instant (<30ms).

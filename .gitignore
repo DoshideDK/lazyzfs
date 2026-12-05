@@ -1,6 +1,7 @@
 # Binaries
 /bin/
 /ztui
+/lazyzfs
 *.exe
 
 # Test & coverage

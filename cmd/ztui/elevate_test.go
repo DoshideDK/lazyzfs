@@ -60,7 +60,7 @@ func TestBuildElevateArgs(t *testing.T) {
 		"sudo", "-n", "-E", "env",
 		"HOME=/mnt/zpool/home/dk",
 		"PATH=/home/linuxbrew/.linuxbrew/bin:/usr/bin",
-		"ZTUI_ELEVATED=1",
+		"LAZYZFS_ELEVATED=1",
 		"/mnt/zpool/home/dk/.local/bin/ztui",
 		"--cwd-file", "/tmp/cwd", "/mnt/zpool/app",
 	}

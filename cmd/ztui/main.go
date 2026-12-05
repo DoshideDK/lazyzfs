@@ -40,22 +40,23 @@ func main() {
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] [path]                               Launch interactive TUI (default: current directory)\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] log [path]                           List snapshots (HEAD~N) for path\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] history [--all] <file>               Show deduplicated version history for a file\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] diff [-s ref] [path ...]             Show colored diff against a snapshot\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] restore [--hard|--soft] [-n] [...]   Restore files/dirs from a snapshot (zr equivalent)\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] commit [-m msg] [-f] [path]          Create a ZFS snapshot (zcommit equivalent)\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] drop [-m name | ref] [path]          Destroy a ZFS snapshot (zdrop equivalent)\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] path [--live|--snap-root|-s ref]     Resolve snapshot/live path for shell cd\n")
-		fmt.Fprintf(os.Stderr, "  ztui [flags] init zsh                             Print zsh wrappers & completion script\n\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] [path]                               Launch interactive TUI (default: current directory)\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] log [path]                           List snapshots (HEAD~N) for path\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] history [--all] <file>               Show deduplicated version history for a file\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] diff [-s ref] [path ...]             Show colored diff against a snapshot\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] restore [--hard|--soft] [-n] [...]   Restore files/dirs from a snapshot (zr equivalent)\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] commit [-m msg] [-f] [path]          Create a ZFS snapshot (zcommit equivalent)\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] drop [-m name | ref] [path]          Destroy a ZFS snapshot (zdrop equivalent)\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] path [--live|--snap-root|-s ref]     Resolve snapshot/live path for shell cd\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] step [--all] <older|newer|live>      Step to adjacent changed snapshot (for Yazi)\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] init zsh                             Print zsh wrappers & completion script\n\n")
 		fmt.Fprintf(os.Stderr, "Flags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 
 	if showVersion {
-		fmt.Printf("ztui %s\n", version)
+		fmt.Printf("lazyzfs %s\n", version)
 		return
 	}
 
@@ -131,7 +132,7 @@ func main() {
 	tc, err := svc.ResolveContext(target)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		fmt.Fprintf(os.Stderr, "Hint: run inside a ZFS dataset, or try: ztui --mock-demo /tmp/ztui-demo\n")
+		fmt.Fprintf(os.Stderr, "Hint: run inside a ZFS dataset, or try: lazyzfs --mock-demo /tmp/lazyzfs-demo\n")
 		os.Exit(1)
 	}
 

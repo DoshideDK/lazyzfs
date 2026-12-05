@@ -106,6 +106,7 @@ type App struct {
 	snapshots        []core.SnapRef
 	snapCursor       int
 	changedOnly      bool
+	changedLoading   bool
 	changedSnapNames map[string]bool
 	pinnedBaseSnap   string
 	pinnedBaseLabel  string
@@ -276,9 +277,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmds []tea.Cmd
 		if a.changedOnly {
+			a.changedSnapNames = nil
+			a.changedLoading = true
 			cmds = append(cmds, a.loadChangedSnapsCmd())
-		}
-		if len(a.visibleSnapshots()) > 0 {
+		} else if len(a.visibleSnapshots()) > 0 {
 			cmds = append(cmds, a.loadDiffForSelectedSnap())
 		} else {
 			a.diffEntries = nil
@@ -290,14 +292,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.reqID != a.changedReqID {
 			return a, nil
 		}
+		a.changedLoading = false
 		if msg.err != nil {
 			if !errors.Is(msg.err, context.Canceled) {
 				a.statusErr = fmt.Sprintf("filter changed snapshots: %v", msg.err)
 			}
-			return a, nil
+			// Fall back to empty filter map on error so UI doesn't stay stuck loading.
+			a.changedSnapNames = nil
+			return a, a.loadDiffForSelectedSnap()
 		}
 		a.changedSnapNames = msg.snapSet
 		a.clampSnapCursor()
+		if len(a.visibleSnapshots()) == 0 {
+			a.diffEntries = nil
+			a.previewVP.SetContent(dimStyle.Render("No changed snapshots for this directory. Press 'f' to view all."))
+			return a, nil
+		}
 		return a, a.loadDiffForSelectedSnap()
 
 	case diffLoadedMsg:
@@ -749,9 +759,12 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 	case config.ActionSnapToggleChangedOnly:
 		a.changedOnly = !a.changedOnly
 		if a.changedOnly {
+			a.changedSnapNames = nil
+			a.changedLoading = true
 			a.statusMsg = "Filter: changed-only snapshots"
 			return a, a.loadChangedSnapsCmd()
 		}
+		a.changedLoading = false
 		a.statusMsg = "Filter: all snapshots"
 		a.clampSnapCursor()
 		return a, a.loadDiffForSelectedSnap()
@@ -1267,6 +1280,9 @@ func (a *App) loadPreviewForCurrentSelection() tea.Cmd {
 // Selection & filtering helpers.
 
 func (a *App) visibleSnapshots() []core.SnapRef {
+	if a.changedOnly && a.changedLoading {
+		return nil
+	}
 	out := make([]core.SnapRef, 0, len(a.snapshots))
 	filter := strings.ToLower(strings.TrimSpace(a.snapFilter))
 	for _, s := range a.snapshots {
@@ -1613,7 +1629,7 @@ func (a *App) renderHeader() string {
 	}
 
 	left := fmt.Sprintf("%s %s%s  %s  %s",
-		headerTitleStyle.Render("zfs-tui"),
+		headerTitleStyle.Render("lazyzfs"),
 		headerDatasetStyle.Render(a.tc.Dataset),
 		dimStyle.Render(":"+rel),
 		dimStyle.Render("["+modeTag+"]"),
@@ -1666,7 +1682,9 @@ func (a *App) renderSnapshotsPane(width, height int) string {
 	}
 
 	var lines []string
-	if len(snaps) == 0 {
+	if a.changedOnly && a.changedLoading {
+		lines = append(lines, dimStyle.Render(" Filtering changed snapshots…"))
+	} else if len(snaps) == 0 {
 		lines = append(lines, dimStyle.Render(" (no snapshots)"))
 	} else {
 		start, end := visibleWindow(a.snapCursor, len(snaps), innerH)

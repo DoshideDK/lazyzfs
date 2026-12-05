@@ -84,15 +84,26 @@ func DefaultConfig() *Config {
 }
 
 // DefaultConfigPath returns the XDG-compliant default config file path.
+// It prefers ~/.config/lazyzfs/config.toml and falls back to ~/.config/zfs-tui/config.toml if present.
 func DefaultConfigPath() string {
+	var base string
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "zfs-tui", "config.toml")
+		base = xdg
+	} else if home, err := os.UserHomeDir(); err == nil {
+		base = filepath.Join(home, ".config")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
+	if base == "" {
 		return ""
 	}
-	return filepath.Join(home, ".config", "zfs-tui", "config.toml")
+	primary := filepath.Join(base, "lazyzfs", "config.toml")
+	if _, err := os.Stat(primary); err == nil {
+		return primary
+	}
+	legacy := filepath.Join(base, "zfs-tui", "config.toml")
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return primary
 }
 
 // Load reads configuration from customPath (or the default XDG path if empty).
@@ -157,8 +168,8 @@ func ParseInto(data []byte, cfg *Config) error {
 // DefaultConfigTOML renders a documented TOML template reflecting all default settings and keybindings.
 func DefaultConfigTOML() string {
 	var buf bytes.Buffer
-	buf.WriteString("# zfs-tui configuration file\n")
-	buf.WriteString("# Default location: ~/.config/zfs-tui/config.toml\n\n")
+	buf.WriteString("# lazyzfs configuration file\n")
+	buf.WriteString("# Default location: ~/.config/lazyzfs/config.toml\n\n")
 
 	buf.WriteString("[tools]\n")
 	buf.WriteString("# External file manager invoked on snapshot paths ({{.Path}})\n")

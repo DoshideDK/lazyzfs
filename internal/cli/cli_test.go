@@ -385,7 +385,8 @@ func TestInitZshSubcommand(t *testing.T) {
 		t.Fatalf("init zsh failed (code=%d): stderr=%s", code, errOut)
 	}
 	required := []string{
-		"zt()",
+		"lz()",
+		"alias zt='lz'",
 		"--cwd-file",
 		"zsnap()",
 		"zwd()",
@@ -400,12 +401,12 @@ func TestInitZshSubcommand(t *testing.T) {
 		"alias zrestore='zr'",
 		"alias zreset='zr'",
 		"alias zcheckout='zr'",
-		"_ztui_complete_snapshots()",
-		"ztui complete-snaps",
+		"_lazyzfs_complete_snapshots()",
+		"lazyzfs complete-snaps",
 		"_describe -V",
 		"-Q",
-		"_comp_ztui_snap()",
-		"_comp_ztui_zr()",
+		"_comp_lazyzfs_snap()",
+		"_comp_lazyzfs_zr()",
 		"fzf-tab",
 		"--no-sort",
 		"compdef",
