@@ -1,0 +1,209 @@
+package backend
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestUnescapeZfsPath(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "plain ascii",
+			in:   "/tank/home/src/main.go",
+			want: "/tank/home/src/main.go",
+		},
+		{
+			name: "spaces and tabs",
+			in:   `/tank/my\040folder/file\011name.txt`,
+			want: "/tank/my folder/file\tname.txt",
+		},
+		{
+			name: "chinese utf8 octal sequence",
+			// "中文" in UTF-8 is E4 B8 AD E6 96 87 -> octal 344 270 255 346 226 207
+			in:   `/tank/docs/\344\270\255\346\226\207.md`,
+			want: "/tank/docs/中文.md",
+		},
+		{
+			name: "escaped backslash and octal backslash",
+			in:   `/tank/a\\b/\134c`,
+			want: `/tank/a\b/\c`,
+		},
+		{
+			name: "trailing incomplete escape kept literal",
+			in:   `/tank/foo\04`,
+			want: `/tank/foo\04`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := unescapeZfsPath(tc.in)
+			if got != tc.want {
+				t.Fatalf("unescapeZfsPath(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseZfsListOutput(t *testing.T) {
+	raw := "" +
+		"tank/home@20261205_180000\t1796493600\t4096\n" +
+		"tank/home/child@20261205_170000\t1796490000\t1024\n" +
+		"tank/home@20261205_100000\t1796464800\t-\n"
+
+	snaps, err := parseZfsListOutput("tank/home", raw)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(snaps) != 2 {
+		t.Fatalf("got %d snapshots, want 2 (child dataset snapshot should be skipped)", len(snaps))
+	}
+
+	if snaps[0].Name != "20261205_180000" || snaps[0].Dataset != "tank/home" {
+		t.Errorf("snap[0] = %+v, unexpected name/dataset", snaps[0])
+	}
+	if !snaps[0].CreatedAt.Equal(time.Unix(1796493600, 0).UTC()) {
+		t.Errorf("snap[0].CreatedAt = %v, want %v", snaps[0].CreatedAt, time.Unix(1796493600, 0).UTC())
+	}
+	if snaps[0].UsedBytes != 4096 {
+		t.Errorf("snap[0].UsedBytes = %d, want 4096", snaps[0].UsedBytes)
+	}
+
+	if snaps[1].Name != "20261205_100000" || snaps[1].UsedBytes != 0 {
+		t.Errorf("snap[1] = %+v, want name=20261205_100000 used=0", snaps[1])
+	}
+}
+
+func TestParseZfsListOutputErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"too few columns", "tank/home@snap1\t1796493600\n"},
+		{"invalid timestamp", "tank/home@snap1\tnotanumber\t100\n"},
+		{"invalid used bytes", "tank/home@snap1\t1796493600\tbad\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseZfsListOutput("tank/home", tc.raw); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestParseZfsDiffOutput(t *testing.T) {
+	raw := "" +
+		"+\t/mnt/tank/home/new\\040file.txt\n" +
+		"-\t/mnt/tank/home/old\\011file.conf\n" +
+		"M\t/mnt/tank/home/docs/\\344\\270\\255\\346\\226\\207.md\n" +
+		"R\t/mnt/tank/home/a.txt\t/mnt/tank/home/dir/b.txt\n"
+
+	entries, err := parseZfsDiffOutput(raw, "/mnt/tank/home")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("got %d entries, want 4", len(entries))
+	}
+
+	want := []DiffEntry{
+		{Kind: DiffAdded, RelPath: "/new file.txt"},
+		{Kind: DiffRemoved, RelPath: "/old\tfile.conf"},
+		{Kind: DiffModified, RelPath: "/docs/中文.md"},
+		{Kind: DiffRenamed, OldPath: "/a.txt", RelPath: "/dir/b.txt"},
+	}
+	for i := range want {
+		if entries[i] != want[i] {
+			t.Errorf("entry[%d] = %+v, want %+v", i, entries[i], want[i])
+		}
+	}
+}
+
+func TestParseZfsDiffOutputErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"missing tab", "M /mnt/tank/a\n"},
+		{"rename missing destination", "R\t/mnt/tank/a\n"},
+		{"unknown tag", "X\t/mnt/tank/a\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseZfsDiffOutput(tc.raw, "/mnt/tank"); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestRealBackendErrorMappings(t *testing.T) {
+	t.Run("ResolveDataset via findmnt and non-zfs", func(t *testing.T) {
+		rb := &RealBackend{
+			runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+				if name == "findmnt" {
+					return []byte("tank/data /mnt/tank/data zfs\n"), nil, nil
+				}
+				return nil, nil, errors.New("unexpected command")
+			},
+		}
+		ds, mp, err := rb.ResolveDataset("/mnt/tank/data/.zfs/snapshot/s1/file.txt")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ds != "tank/data" || mp != "/mnt/tank/data" {
+			t.Fatalf("got (%q, %q), want (tank/data, /mnt/tank/data)", ds, mp)
+		}
+
+		rbExt4 := &RealBackend{
+			runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+				return []byte("/dev/sda1 / ext4\n"), nil, nil
+			},
+		}
+		if _, _, err := rbExt4.ResolveDataset("/etc/hosts"); !errors.Is(err, ErrNotZFS) {
+			t.Fatalf("expected ErrNotZFS, got %v", err)
+		}
+	})
+
+	t.Run("CreateSnapshot exists error", func(t *testing.T) {
+		rb := &RealBackend{
+			runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+				return nil, []byte("cannot create snapshot 'tank/data@s1': dataset already exists\n"), errors.New("exit status 1")
+			},
+		}
+		if err := rb.CreateSnapshot("tank/data", "s1"); !errors.Is(err, ErrSnapExists) {
+			t.Fatalf("expected ErrSnapExists, got %v", err)
+		}
+	})
+
+	t.Run("DestroySnapshot not found error", func(t *testing.T) {
+		rb := &RealBackend{
+			runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+				return nil, []byte("could not find any snapshots to destroy; check snapshot names.\n"), errors.New("exit status 1")
+			},
+		}
+		if err := rb.DestroySnapshot("tank/data", "missing"); !errors.Is(err, ErrSnapNotFound) {
+			t.Fatalf("expected ErrSnapNotFound, got %v", err)
+		}
+	})
+
+	t.Run("DiffSnapshots permission denied maps to ErrDiffUnavailable", func(t *testing.T) {
+		rb := &RealBackend{
+			runCmd: func(name string, args ...string) ([]byte, []byte, error) {
+				if len(args) > 0 && args[0] == "get" {
+					return []byte("/mnt/tank/data\n"), nil, nil
+				}
+				return nil, []byte("Unable to determine path or stats for object: Permission denied\n"), errors.New("exit status 1")
+			},
+		}
+		if _, err := rb.DiffSnapshots("tank/data", "s1", "s2"); !errors.Is(err, ErrDiffUnavailable) {
+			t.Fatalf("expected ErrDiffUnavailable, got %v", err)
+		}
+	})
+}

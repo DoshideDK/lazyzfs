@@ -1,0 +1,1617 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/dk/zfs-tui/internal/backend"
+	"github.com/dk/zfs-tui/internal/config"
+	"github.com/dk/zfs-tui/internal/core"
+)
+
+type viewMode int
+
+const (
+	viewWorkspace viewMode = iota
+	viewHistory
+)
+
+type focusPane int
+
+const (
+	paneSnapshots focusPane = iota
+	paneFiles
+	panePreview
+)
+
+// Async Bubble Tea messages.
+type snapshotsLoadedMsg struct {
+	reqID int
+	snaps []core.SnapRef
+	err   error
+}
+
+type changedSnapsLoadedMsg struct {
+	reqID   int
+	snapSet map[string]bool
+	err     error
+}
+
+type diffLoadedMsg struct {
+	reqID        int
+	entries      []backend.DiffEntry
+	usedFallback bool
+	err          error
+}
+
+type previewLoadedMsg struct {
+	reqID  int
+	result core.FileDiffResult
+	err    error
+}
+
+type historyLoadedMsg struct {
+	reqID    int
+	relPath  string
+	versions []core.FileVersion
+	err      error
+}
+
+type chordTimeoutMsg struct {
+	id int
+}
+
+// App is the top-level Bubble Tea model for zfs-tui.
+type App struct {
+	engine core.Engine
+	cfg    *config.Config
+	tc     core.TargetContext
+
+	width  int
+	height int
+
+	view  viewMode
+	focus focusPane
+
+	// Multi-key chord state (e.g. "g g").
+	pendingKey   string
+	pendingSeqID int
+
+	// Inline search filter state.
+	searching   bool
+	searchInput textInput
+	snapFilter  string
+	fileFilter  string
+	histFilter  string
+
+	// Workspace state.
+	snapshots        []core.SnapRef
+	snapCursor       int
+	changedOnly      bool
+	changedSnapNames map[string]bool
+	pinnedBaseSnap   string
+	pinnedBaseLabel  string
+
+	diffEntries  []backend.DiffEntry
+	usedFallback bool
+	fileCursor   int
+	fileTreeMode bool
+
+	// Preview state.
+	previewVP         viewport.Model
+	previewMode       core.DiffMode
+	previewResult     core.FileDiffResult
+	previewLoading    bool
+	fullscreenPreview bool
+
+	// File History view state.
+	historyRelPath    string
+	historyVersions   []core.FileVersion
+	historyCursor     int
+	historyCompareLiv bool // true = compare selected vs LIVE, false = compare vs Previous Version
+	historyLoading    bool
+
+	// Modals.
+	activeModal  modalKind
+	restoreModal restoreModalState
+	commitModal  commitModalState
+	dropModal    dropModalState
+	helpModal    helpModalState
+
+	// Status bar feedback.
+	statusMsg string
+	statusErr string
+
+	// Cancellation & request versioning for async operations.
+	snapReqID     int
+	snapCancel    context.CancelFunc
+	changedReqID  int
+	changedCancel context.CancelFunc
+	diffReqID     int
+	diffCancel    context.CancelFunc
+	previewReqID  int
+	previewCancel context.CancelFunc
+	historyReqID  int
+	historyCancel context.CancelFunc
+}
+
+// NewApp constructs a new Bubble Tea App model.
+func NewApp(engine core.Engine, cfg *config.Config, tc core.TargetContext) *App {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	if cfg.Keymap == nil {
+		km, err := config.BuildKeymap(cfg.Keybindings)
+		if err != nil {
+			km, _ = config.BuildKeymap(nil)
+		}
+		cfg.Keymap = km
+	}
+
+	si := newTextInput()
+	si.Prompt = "/ "
+	si.CharLimit = 128
+
+	vp := viewport.New(60, 20)
+	vp.SetHorizontalStep(4)
+
+	initialView := viewWorkspace
+	historyRelPath := ""
+	if !tc.IsDir {
+		initialView = viewHistory
+		historyRelPath = tc.RelPath
+	}
+
+	return &App{
+		engine:            engine,
+		cfg:               cfg,
+		tc:                tc,
+		width:             100,
+		height:            30,
+		view:              initialView,
+		focus:             paneSnapshots,
+		searchInput:       si,
+		previewVP:         vp,
+		previewMode:       core.DiffModeUnified,
+		historyRelPath:    historyRelPath,
+		historyCompareLiv: true,
+	}
+}
+
+// Run launches the Bubble Tea program with alt-screen and optional mouse support.
+func Run(engine core.Engine, cfg *config.Config, tc core.TargetContext) error {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	opts := []tea.ProgramOption{tea.WithAltScreen()}
+	if cfg.UI.Mouse {
+		opts = append(opts, tea.WithMouseCellMotion())
+	}
+	prog := tea.NewProgram(NewApp(engine, cfg, tc), opts...)
+	_, err := prog.Run()
+	return err
+}
+
+// Init kicks off initial asynchronous data loading.
+func (a *App) Init() tea.Cmd {
+	if a.view == viewHistory {
+		return a.loadHistoryCmd(a.historyRelPath)
+	}
+	return a.loadSnapshotsCmd()
+}
+
+// Update handles Bubble Tea messages.
+func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		a.width = maxInt(msg.Width, 40)
+		a.height = maxInt(msg.Height, 12)
+		a.resizeViewport()
+		return a, nil
+
+	case chordTimeoutMsg:
+		if msg.id == a.pendingSeqID {
+			a.pendingKey = ""
+		}
+		return a, nil
+
+	case snapshotsLoadedMsg:
+		if msg.reqID != a.snapReqID {
+			return a, nil
+		}
+		if msg.err != nil {
+			if !errors.Is(msg.err, context.Canceled) {
+				a.statusErr = fmt.Sprintf("load snapshots: %v", msg.err)
+			}
+			return a, nil
+		}
+		a.statusErr = ""
+		a.snapshots = msg.snaps
+		a.snapCursor = 0
+		if a.tc.InitialSnap != "" {
+			for i, s := range a.snapshots {
+				if s.Snapshot.Name == a.tc.InitialSnap {
+					a.snapCursor = i
+					break
+				}
+			}
+		}
+		var cmds []tea.Cmd
+		if a.changedOnly {
+			cmds = append(cmds, a.loadChangedSnapsCmd())
+		}
+		if len(a.visibleSnapshots()) > 0 {
+			cmds = append(cmds, a.loadDiffForSelectedSnap())
+		} else {
+			a.diffEntries = nil
+			a.previewVP.SetContent(dimStyle.Render("No snapshots found for this path."))
+		}
+		return a, tea.Batch(cmds...)
+
+	case changedSnapsLoadedMsg:
+		if msg.reqID != a.changedReqID {
+			return a, nil
+		}
+		if msg.err != nil {
+			if !errors.Is(msg.err, context.Canceled) {
+				a.statusErr = fmt.Sprintf("filter changed snapshots: %v", msg.err)
+			}
+			return a, nil
+		}
+		a.changedSnapNames = msg.snapSet
+		a.clampSnapCursor()
+		return a, a.loadDiffForSelectedSnap()
+
+	case diffLoadedMsg:
+		if msg.reqID != a.diffReqID {
+			return a, nil
+		}
+		if msg.err != nil {
+			if !errors.Is(msg.err, context.Canceled) {
+				a.statusErr = fmt.Sprintf("diff directory: %v", msg.err)
+			}
+			return a, nil
+		}
+		a.statusErr = ""
+		a.diffEntries = msg.entries
+		a.usedFallback = msg.usedFallback
+		a.fileCursor = 0
+		return a, a.loadPreviewForCurrentSelection()
+
+	case previewLoadedMsg:
+		if msg.reqID != a.previewReqID {
+			return a, nil
+		}
+		a.previewLoading = false
+		if msg.err != nil {
+			if !errors.Is(msg.err, context.Canceled) {
+				a.previewVP.SetContent(statusErrorStyle.Render(fmt.Sprintf("Preview error: %v", msg.err)))
+			}
+			return a, nil
+		}
+		a.previewResult = msg.result
+		content := msg.result.Content
+		if content == "" {
+			if msg.result.Identical {
+				content = dimStyle.Render("(No differences — files are identical)")
+			} else if msg.result.IsBinary {
+				content = dimStyle.Render("(Binary file)")
+			} else {
+				content = dimStyle.Render("(Empty file)")
+			}
+		}
+		a.previewVP.SetContent(content)
+		a.previewVP.GotoTop()
+		return a, nil
+
+	case historyLoadedMsg:
+		if msg.reqID != a.historyReqID {
+			return a, nil
+		}
+		a.historyLoading = false
+		if msg.err != nil {
+			if !errors.Is(msg.err, context.Canceled) {
+				a.statusErr = fmt.Sprintf("load file history: %v", msg.err)
+			}
+			return a, nil
+		}
+		a.statusErr = ""
+		a.historyRelPath = msg.relPath
+		a.historyVersions = msg.versions
+		a.historyCursor = 0
+		return a, a.loadPreviewForCurrentSelection()
+
+	case restoreDryRunMsg:
+		a.restoreModal.dryRunLoading = false
+		if msg.err != nil {
+			a.restoreModal.dryRunErr = msg.err
+		} else {
+			a.restoreModal.dryRunErr = nil
+			a.restoreModal.dryRunOutput = msg.res.Output
+			if a.restoreModal.dryRunOutput == "" {
+				a.restoreModal.dryRunOutput = "(No changes would be made)"
+			}
+		}
+		return a, nil
+
+	case restoreExecMsg:
+		a.restoreModal.executing = false
+		if msg.err != nil {
+			a.restoreModal.execErr = msg.err
+			return a, nil
+		}
+		res := msg.res
+		a.restoreModal.result = &res
+		a.restoreModal.execErr = nil
+		if res.PreRestoreSnap != "" {
+			a.statusMsg = fmt.Sprintf("Restored (safety snap: %s)", res.PreRestoreSnap)
+		} else {
+			a.statusMsg = "Restore completed"
+		}
+		return a, a.refreshCurrentViewCmd()
+
+	case commitResultMsg:
+		a.commitModal.submitting = false
+		if msg.err != nil {
+			a.commitModal.err = msg.err
+			return a, nil
+		}
+		a.closeModal()
+		a.statusMsg = fmt.Sprintf("Created snapshot %s@%s", a.tc.Dataset, msg.snapName)
+		return a, a.refreshCurrentViewCmd()
+
+	case dropResultMsg:
+		a.dropModal.submitting = false
+		if msg.err != nil {
+			a.dropModal.err = msg.err
+			return a, nil
+		}
+		if a.pinnedBaseSnap == msg.snapName {
+			a.pinnedBaseSnap = ""
+			a.pinnedBaseLabel = ""
+		}
+		a.closeModal()
+		a.statusMsg = fmt.Sprintf("Destroyed snapshot %s@%s", a.tc.Dataset, msg.snapName)
+		return a, a.refreshCurrentViewCmd()
+
+	case execFinishedMsg:
+		if msg.err != nil {
+			a.statusErr = fmt.Sprintf("%s exited with error: %v", msg.tool, msg.err)
+		} else {
+			a.statusMsg = fmt.Sprintf("Returned from %s", msg.tool)
+		}
+		return a, a.refreshCurrentViewCmd()
+
+	case tea.KeyMsg:
+		return a.handleKeyMsg(msg)
+	}
+
+	return a, nil
+}
+
+func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if a.activeModal != modalNone {
+		return a.updateModal(msg)
+	}
+
+	if a.searching {
+		return a.updateSearchInput(msg)
+	}
+
+	keyStr := msg.String()
+	scopes := a.activeScopes()
+
+	candidate := keyStr
+	if a.pendingKey != "" {
+		candidate = a.pendingKey + " " + keyStr
+	}
+
+	act, state := a.cfg.Keymap.Resolve(candidate, scopes...)
+	switch state {
+	case config.MatchExact:
+		a.pendingKey = ""
+		return a.dispatchAction(act)
+
+	case config.MatchPrefix:
+		a.pendingKey = candidate
+		a.pendingSeqID++
+		seqID := a.pendingSeqID
+		return a, tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg {
+			return chordTimeoutMsg{id: seqID}
+		})
+
+	case config.MatchNone:
+		if a.pendingKey != "" {
+			a.pendingKey = ""
+			// Retry resolving just the newly pressed key.
+			act2, state2 := a.cfg.Keymap.Resolve(keyStr, scopes...)
+			if state2 == config.MatchExact {
+				return a.dispatchAction(act2)
+			}
+			if state2 == config.MatchPrefix {
+				a.pendingKey = keyStr
+				a.pendingSeqID++
+				seqID := a.pendingSeqID
+				return a, tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg {
+					return chordTimeoutMsg{id: seqID}
+				})
+			}
+		}
+	}
+
+	return a, nil
+}
+
+func (a *App) activeScopes() []config.Scope {
+	if a.view == viewHistory {
+		if a.focus == panePreview {
+			return []config.Scope{config.ScopePreview, config.ScopeNav, config.ScopeGlobal}
+		}
+		return []config.Scope{config.ScopePreview, config.ScopeFiles, config.ScopeNav, config.ScopeGlobal}
+	}
+
+	switch a.focus {
+	case paneSnapshots:
+		return []config.Scope{config.ScopeSnapshots, config.ScopeNav, config.ScopeGlobal}
+	case paneFiles:
+		return []config.Scope{config.ScopeFiles, config.ScopeNav, config.ScopeGlobal}
+	case panePreview:
+		return []config.Scope{config.ScopePreview, config.ScopeNav, config.ScopeGlobal}
+	default:
+		return []config.Scope{config.ScopeNav, config.ScopeGlobal}
+	}
+}
+
+func (a *App) updateSearchInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyEsc:
+		a.searching = false
+		a.setActiveFilter("")
+		a.searchInput.SetValue("")
+		a.searchInput.Blur()
+		return a, a.onSelectionChanged()
+	case tea.KeyEnter:
+		a.searching = false
+		a.searchInput.Blur()
+		return a, a.onSelectionChanged()
+	}
+	var cmd tea.Cmd
+	a.searchInput, cmd = a.searchInput.Update(msg)
+	a.setActiveFilter(a.searchInput.Value())
+	return a, cmd
+}
+
+func (a *App) setActiveFilter(val string) {
+	if a.view == viewHistory {
+		a.histFilter = val
+		a.clampHistoryCursor()
+		return
+	}
+	switch a.focus {
+	case paneSnapshots:
+		a.snapFilter = val
+		a.clampSnapCursor()
+	case paneFiles:
+		a.fileFilter = val
+		a.clampFileCursor()
+	}
+}
+
+func (a *App) getActiveFilter() string {
+	if a.view == viewHistory {
+		return a.histFilter
+	}
+	switch a.focus {
+	case paneSnapshots:
+		return a.snapFilter
+	case paneFiles:
+		return a.fileFilter
+	default:
+		return ""
+	}
+}
+
+func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
+	a.statusErr = ""
+
+	switch act {
+	// Global actions.
+	case config.ActionQuit:
+		a.cancelAll()
+		return a, tea.Quit
+
+	case config.ActionHelp:
+		a.openHelpModal()
+		return a, nil
+
+	case config.ActionRefresh:
+		a.statusMsg = "Refreshing..."
+		return a, a.refreshCurrentViewCmd()
+
+	case config.ActionSearch:
+		if a.focus == panePreview {
+			return a, nil
+		}
+		a.searching = true
+		a.searchInput.SetValue(a.getActiveFilter())
+		a.searchInput.Focus()
+		return a, nil
+
+	case config.ActionCancel:
+		if a.fullscreenPreview {
+			a.fullscreenPreview = false
+			a.resizeViewport()
+			return a, nil
+		}
+		if a.getActiveFilter() != "" {
+			a.setActiveFilter("")
+			return a, a.onSelectionChanged()
+		}
+		if a.view == viewHistory && a.tc.IsDir {
+			a.view = viewWorkspace
+			a.focus = paneFiles
+			a.resizeViewport()
+			return a, a.loadPreviewForCurrentSelection()
+		}
+		if a.pinnedBaseSnap != "" {
+			a.pinnedBaseSnap = ""
+			a.pinnedBaseLabel = ""
+			return a, a.loadDiffForSelectedSnap()
+		}
+		return a, nil
+
+	case config.ActionFocusNext:
+		if a.view == viewHistory {
+			if a.focus == panePreview {
+				a.focus = paneSnapshots
+			} else {
+				a.focus = panePreview
+			}
+			return a, nil
+		}
+		a.focus = (a.focus + 1) % 3
+		return a, nil
+
+	case config.ActionFocusPrev:
+		if a.view == viewHistory {
+			if a.focus == panePreview {
+				a.focus = paneSnapshots
+			} else {
+				a.focus = panePreview
+			}
+			return a, nil
+		}
+		a.focus = (a.focus + 2) % 3
+		return a, nil
+
+	case config.ActionFocusSnapshots:
+		a.focus = paneSnapshots
+		return a, nil
+
+	case config.ActionFocusFiles:
+		if a.view == viewWorkspace {
+			a.focus = paneFiles
+		}
+		return a, nil
+
+	case config.ActionFocusPreview:
+		a.focus = panePreview
+		return a, nil
+
+	// Navigation actions.
+	case config.ActionNavDown:
+		return a, a.moveCursor(1)
+	case config.ActionNavUp:
+		return a, a.moveCursor(-1)
+	case config.ActionNavTop:
+		return a, a.jumpCursor(true)
+	case config.ActionNavBottom:
+		return a, a.jumpCursor(false)
+	case config.ActionNavPageDown:
+		return a, a.pageCursor(1)
+	case config.ActionNavPageUp:
+		return a, a.pageCursor(-1)
+
+	// Snapshots pane actions.
+	case config.ActionSnapCommit:
+		a.openCommitModal()
+		return a, nil
+
+	case config.ActionSnapDrop:
+		if snap, ok := a.selectedSnapshot(); ok {
+			a.openDropModal(snap)
+		}
+		return a, nil
+
+	case config.ActionSnapPinBase:
+		if snap, ok := a.selectedSnapshot(); ok {
+			if a.pinnedBaseSnap == snap.Snapshot.Name {
+				a.pinnedBaseSnap = ""
+				a.pinnedBaseLabel = ""
+				a.statusMsg = "Unpinned base snapshot (comparing against LIVE)"
+			} else {
+				a.pinnedBaseSnap = snap.Snapshot.Name
+				a.pinnedBaseLabel = snap.Label
+				a.statusMsg = fmt.Sprintf("Pinned base: %s (%s)", snap.Label, snap.Snapshot.Name)
+			}
+			return a, a.loadDiffForSelectedSnap()
+		}
+		return a, nil
+
+	case config.ActionSnapToggleChangedOnly:
+		a.changedOnly = !a.changedOnly
+		if a.changedOnly {
+			a.statusMsg = "Filter: changed-only snapshots"
+			return a, a.loadChangedSnapsCmd()
+		}
+		a.statusMsg = "Filter: all snapshots"
+		a.clampSnapCursor()
+		return a, a.loadDiffForSelectedSnap()
+
+	case config.ActionSnapOpenExplorer:
+		if snap, ok := a.selectedSnapshot(); ok {
+			return a, execExplorerCmd(a.cfg, snap.SnapPath)
+		}
+		return a, nil
+
+	case config.ActionSnapOpenShell:
+		if snap, ok := a.selectedSnapshot(); ok {
+			return a, execShellCmd(snap.SnapPath)
+		}
+		return a, nil
+
+	case config.ActionSnapRestoreDir:
+		if snap, ok := a.selectedSnapshot(); ok {
+			opts := core.RestoreOptions{
+				Dataset:  a.tc.Dataset,
+				SnapName: snap.Snapshot.Name,
+				SnapPath: snap.SnapPath,
+				LivePath: a.tc.LivePath,
+				IsDir:    a.tc.IsDir,
+			}
+			target := a.tc.RelPath
+			if target == "" {
+				target = "/"
+			}
+			a.openRestoreModal(opts, target, fmt.Sprintf("%s (%s)", snap.Label, snap.Snapshot.Name))
+		}
+		return a, nil
+
+	// Files pane actions (also partially shared with History view).
+	case config.ActionFileHistory:
+		if entry, ok := a.selectedDiffEntry(); ok {
+			a.view = viewHistory
+			a.focus = paneSnapshots
+			a.histFilter = ""
+			a.historyRelPath = entry.RelPath
+			a.resizeViewport()
+			return a, a.loadHistoryCmd(entry.RelPath)
+		}
+		return a, nil
+
+	case config.ActionFileRestore:
+		if a.view == viewHistory {
+			if ver, ok := a.selectedHistoryVersion(); ok {
+				livePath := filepath.Join(a.tc.Mountpoint, strings.TrimPrefix(a.historyRelPath, "/"))
+				opts := core.RestoreOptions{
+					Dataset:  a.tc.Dataset,
+					SnapName: ver.SnapRef.Snapshot.Name,
+					SnapPath: ver.SnapRef.SnapPath,
+					LivePath: livePath,
+					IsDir:    ver.IsDir,
+				}
+				a.openRestoreModal(opts, a.historyRelPath, fmt.Sprintf("%s (%s)", ver.SnapRef.Label, ver.SnapRef.Snapshot.Name))
+			}
+			return a, nil
+		}
+		if snap, ok := a.selectedSnapshot(); ok {
+			if entry, ok2 := a.selectedDiffEntry(); ok2 {
+				snapFile := a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
+				liveFile := a.entryLivePath(entry.RelPath)
+				opts := core.RestoreOptions{
+					Dataset:  a.tc.Dataset,
+					SnapName: snap.Snapshot.Name,
+					SnapPath: snapFile,
+					LivePath: liveFile,
+					IsDir:    false,
+				}
+				a.openRestoreModal(opts, entry.RelPath, fmt.Sprintf("%s (%s)", snap.Label, snap.Snapshot.Name))
+			}
+		}
+		return a, nil
+
+	case config.ActionFileOpenDifftool:
+		if a.view == viewHistory {
+			if ver, ok := a.selectedHistoryVersion(); ok {
+				livePath := a.entryLivePath(a.historyRelPath)
+				return a, execDifftoolCmd(a.cfg, ver.SnapRef.SnapPath, livePath)
+			}
+			return a, nil
+		}
+		if snap, ok := a.selectedSnapshot(); ok {
+			if entry, ok2 := a.selectedDiffEntry(); ok2 {
+				snapFile := a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
+				liveFile := a.entryLivePath(entry.RelPath)
+				return a, execDifftoolCmd(a.cfg, snapFile, liveFile)
+			}
+		}
+		return a, nil
+
+	case config.ActionFileOpenExplorer:
+		if a.view == viewHistory {
+			if ver, ok := a.selectedHistoryVersion(); ok {
+				return a, execExplorerCmd(a.cfg, ver.SnapRef.SnapPath)
+			}
+			return a, nil
+		}
+		if snap, ok := a.selectedSnapshot(); ok {
+			if entry, ok2 := a.selectedDiffEntry(); ok2 {
+				snapFile := a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
+				return a, execExplorerCmd(a.cfg, snapFile)
+			}
+		}
+		return a, nil
+
+	case config.ActionFileToggleTree:
+		a.fileTreeMode = !a.fileTreeMode
+		return a, nil
+
+	case config.ActionFileEnter:
+		a.focus = panePreview
+		return a, nil
+
+	// Preview actions.
+	case config.ActionPreviewToggleMode:
+		if a.previewMode == core.DiffModeUnified {
+			a.previewMode = core.DiffModeRaw
+		} else {
+			a.previewMode = core.DiffModeUnified
+		}
+		return a, a.loadPreviewForCurrentSelection()
+
+	case config.ActionPreviewToggleBase:
+		if a.view == viewHistory {
+			a.historyCompareLiv = !a.historyCompareLiv
+			return a, a.loadPreviewForCurrentSelection()
+		}
+		return a, nil
+
+	case config.ActionPreviewScrollLeft:
+		a.previewVP.ScrollLeft(4)
+		return a, nil
+
+	case config.ActionPreviewScrollRight:
+		a.previewVP.ScrollRight(4)
+		return a, nil
+
+	case config.ActionPreviewFullscreen:
+		a.fullscreenPreview = !a.fullscreenPreview
+		a.resizeViewport()
+		return a, nil
+	}
+
+	return a, nil
+}
+
+func (a *App) moveCursor(delta int) tea.Cmd {
+	if a.focus == panePreview {
+		if delta > 0 {
+			a.previewVP.ScrollDown(delta)
+		} else {
+			a.previewVP.ScrollUp(-delta)
+		}
+		return nil
+	}
+	if a.view == viewHistory {
+		vers := a.visibleHistoryVersions()
+		if len(vers) == 0 {
+			return nil
+		}
+		next := clampInt(a.historyCursor+delta, 0, len(vers)-1)
+		if next != a.historyCursor {
+			a.historyCursor = next
+			return a.loadPreviewForCurrentSelection()
+		}
+		return nil
+	}
+	switch a.focus {
+	case paneSnapshots:
+		snaps := a.visibleSnapshots()
+		if len(snaps) == 0 {
+			return nil
+		}
+		next := clampInt(a.snapCursor+delta, 0, len(snaps)-1)
+		if next != a.snapCursor {
+			a.snapCursor = next
+			return a.loadDiffForSelectedSnap()
+		}
+	case paneFiles:
+		files := a.visibleDiffEntries()
+		if len(files) == 0 {
+			return nil
+		}
+		next := clampInt(a.fileCursor+delta, 0, len(files)-1)
+		if next != a.fileCursor {
+			a.fileCursor = next
+			return a.loadPreviewForCurrentSelection()
+		}
+	}
+	return nil
+}
+
+func (a *App) jumpCursor(top bool) tea.Cmd {
+	if a.focus == panePreview {
+		if top {
+			a.previewVP.GotoTop()
+		} else {
+			a.previewVP.GotoBottom()
+		}
+		return nil
+	}
+	if a.view == viewHistory {
+		vers := a.visibleHistoryVersions()
+		if len(vers) == 0 {
+			return nil
+		}
+		target := 0
+		if !top {
+			target = len(vers) - 1
+		}
+		if target != a.historyCursor {
+			a.historyCursor = target
+			return a.loadPreviewForCurrentSelection()
+		}
+		return nil
+	}
+	switch a.focus {
+	case paneSnapshots:
+		snaps := a.visibleSnapshots()
+		if len(snaps) == 0 {
+			return nil
+		}
+		target := 0
+		if !top {
+			target = len(snaps) - 1
+		}
+		if target != a.snapCursor {
+			a.snapCursor = target
+			return a.loadDiffForSelectedSnap()
+		}
+	case paneFiles:
+		files := a.visibleDiffEntries()
+		if len(files) == 0 {
+			return nil
+		}
+		target := 0
+		if !top {
+			target = len(files) - 1
+		}
+		if target != a.fileCursor {
+			a.fileCursor = target
+			return a.loadPreviewForCurrentSelection()
+		}
+	}
+	return nil
+}
+
+func (a *App) pageCursor(dir int) tea.Cmd {
+	if a.focus == panePreview {
+		if dir > 0 {
+			a.previewVP.HalfPageDown()
+		} else {
+			a.previewVP.HalfPageUp()
+		}
+		return nil
+	}
+	step := maxInt(a.height/4, 3)
+	return a.moveCursor(dir * step)
+}
+
+func (a *App) onSelectionChanged() tea.Cmd {
+	if a.view == viewHistory {
+		return a.loadPreviewForCurrentSelection()
+	}
+	if a.focus == paneSnapshots {
+		return a.loadDiffForSelectedSnap()
+	}
+	return a.loadPreviewForCurrentSelection()
+}
+
+// Async loaders with context cancellation.
+
+func (a *App) cancelAll() {
+	if a.snapCancel != nil {
+		a.snapCancel()
+	}
+	if a.changedCancel != nil {
+		a.changedCancel()
+	}
+	if a.diffCancel != nil {
+		a.diffCancel()
+	}
+	if a.previewCancel != nil {
+		a.previewCancel()
+	}
+	if a.historyCancel != nil {
+		a.historyCancel()
+	}
+}
+
+func (a *App) refreshCurrentViewCmd() tea.Cmd {
+	if a.view == viewHistory {
+		return a.loadHistoryCmd(a.historyRelPath)
+	}
+	return a.loadSnapshotsCmd()
+}
+
+func (a *App) loadSnapshotsCmd() tea.Cmd {
+	if a.snapCancel != nil {
+		a.snapCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.snapCancel = cancel
+	a.snapReqID++
+	reqID := a.snapReqID
+	engine := a.engine
+	tc := a.tc
+	return func() tea.Msg {
+		snaps, err := engine.ListFilteredSnapshots(ctx, tc)
+		return snapshotsLoadedMsg{reqID: reqID, snaps: snaps, err: err}
+	}
+}
+
+func (a *App) loadChangedSnapsCmd() tea.Cmd {
+	if a.changedCancel != nil {
+		a.changedCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.changedCancel = cancel
+	a.changedReqID++
+	reqID := a.changedReqID
+	engine := a.engine
+	tc := a.tc
+	return func() tea.Msg {
+		vers, err := engine.FileHistory(ctx, tc, tc.RelPath, false)
+		if err != nil {
+			return changedSnapsLoadedMsg{reqID: reqID, err: err}
+		}
+		set := make(map[string]bool, len(vers))
+		for _, v := range vers {
+			set[v.SnapRef.Snapshot.Name] = true
+		}
+		return changedSnapsLoadedMsg{reqID: reqID, snapSet: set}
+	}
+}
+
+func (a *App) loadDiffForSelectedSnap() tea.Cmd {
+	snap, ok := a.selectedSnapshot()
+	if !ok {
+		a.diffEntries = nil
+		a.previewVP.SetContent(dimStyle.Render("No snapshot selected."))
+		return nil
+	}
+	if a.diffCancel != nil {
+		a.diffCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.diffCancel = cancel
+	a.diffReqID++
+	reqID := a.diffReqID
+	engine := a.engine
+	tc := a.tc
+	fromSnap := snap.Snapshot.Name
+	toSnap := a.pinnedBaseSnap
+
+	return func() tea.Msg {
+		entries, usedFallback, err := engine.DiffDirectory(ctx, tc, fromSnap, toSnap)
+		return diffLoadedMsg{
+			reqID:        reqID,
+			entries:      entries,
+			usedFallback: usedFallback,
+			err:          err,
+		}
+	}
+}
+
+func (a *App) loadHistoryCmd(relPath string) tea.Cmd {
+	if a.historyCancel != nil {
+		a.historyCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.historyCancel = cancel
+	a.historyReqID++
+	a.historyLoading = true
+	reqID := a.historyReqID
+	engine := a.engine
+	tc := a.tc
+	return func() tea.Msg {
+		vers, err := engine.FileHistory(ctx, tc, relPath, false)
+		return historyLoadedMsg{
+			reqID:    reqID,
+			relPath:  relPath,
+			versions: vers,
+			err:      err,
+		}
+	}
+}
+
+func (a *App) loadPreviewForCurrentSelection() tea.Cmd {
+	var snapPath, targetPath string
+
+	if a.view == viewHistory {
+		vers := a.visibleHistoryVersions()
+		if len(vers) == 0 || a.historyCursor >= len(vers) {
+			a.previewVP.SetContent(dimStyle.Render("No file versions available."))
+			return nil
+		}
+		cur := vers[a.historyCursor]
+		snapPath = cur.SnapRef.SnapPath
+		if a.historyCompareLiv {
+			targetPath = a.entryLivePath(a.historyRelPath)
+		} else {
+			// Compare against previous (older) version in the timeline.
+			if a.historyCursor+1 < len(vers) {
+				targetPath = cur.SnapRef.SnapPath
+				snapPath = vers[a.historyCursor+1].SnapRef.SnapPath
+			} else {
+				// Oldest version has no predecessor; show diff from empty or raw.
+				targetPath = cur.SnapRef.SnapPath
+				snapPath = ""
+			}
+		}
+	} else {
+		snap, ok := a.selectedSnapshot()
+		if !ok {
+			a.previewVP.SetContent(dimStyle.Render("No snapshot selected."))
+			return nil
+		}
+		entry, ok2 := a.selectedDiffEntry()
+		if !ok2 {
+			a.previewVP.SetContent(dimStyle.Render("No changed files for this snapshot."))
+			return nil
+		}
+		snapPath = a.entrySnapPath(snap.Snapshot.Name, entry.RelPath)
+		if a.pinnedBaseSnap != "" {
+			targetPath = a.entrySnapPath(a.pinnedBaseSnap, entry.RelPath)
+		} else {
+			targetPath = a.entryLivePath(entry.RelPath)
+		}
+	}
+
+	if a.previewCancel != nil {
+		a.previewCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.previewCancel = cancel
+	a.previewReqID++
+	a.previewLoading = true
+	reqID := a.previewReqID
+	engine := a.engine
+	mode := a.previewMode
+	renderer := a.cfg.Tools.DiffRenderer
+
+	return func() tea.Msg {
+		res, err := engine.RenderFileDiff(ctx, snapPath, targetPath, mode, renderer)
+		return previewLoadedMsg{reqID: reqID, result: res, err: err}
+	}
+}
+
+// Selection & filtering helpers.
+
+func (a *App) visibleSnapshots() []core.SnapRef {
+	out := make([]core.SnapRef, 0, len(a.snapshots))
+	filter := strings.ToLower(strings.TrimSpace(a.snapFilter))
+	for _, s := range a.snapshots {
+		if a.changedOnly && len(a.changedSnapNames) > 0 && !a.changedSnapNames[s.Snapshot.Name] {
+			continue
+		}
+		if filter != "" {
+			hay := strings.ToLower(s.Label + " " + s.Snapshot.Name)
+			if !strings.Contains(hay, filter) {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func (a *App) selectedSnapshot() (core.SnapRef, bool) {
+	snaps := a.visibleSnapshots()
+	if len(snaps) == 0 {
+		return core.SnapRef{}, false
+	}
+	idx := clampInt(a.snapCursor, 0, len(snaps)-1)
+	return snaps[idx], true
+}
+
+func (a *App) clampSnapCursor() {
+	n := len(a.visibleSnapshots())
+	if n == 0 {
+		a.snapCursor = 0
+		return
+	}
+	a.snapCursor = clampInt(a.snapCursor, 0, n-1)
+}
+
+func (a *App) visibleDiffEntries() []backend.DiffEntry {
+	filter := strings.ToLower(strings.TrimSpace(a.fileFilter))
+	out := make([]backend.DiffEntry, 0, len(a.diffEntries))
+	for _, e := range a.diffEntries {
+		if filter != "" && !strings.Contains(strings.ToLower(e.RelPath), filter) {
+			continue
+		}
+		out = append(out, e)
+	}
+	if a.fileTreeMode {
+		sort.SliceStable(out, func(i, j int) bool {
+			return out[i].RelPath < out[j].RelPath
+		})
+	}
+	return out
+}
+
+func (a *App) selectedDiffEntry() (backend.DiffEntry, bool) {
+	entries := a.visibleDiffEntries()
+	if len(entries) == 0 {
+		return backend.DiffEntry{}, false
+	}
+	idx := clampInt(a.fileCursor, 0, len(entries)-1)
+	return entries[idx], true
+}
+
+func (a *App) clampFileCursor() {
+	n := len(a.visibleDiffEntries())
+	if n == 0 {
+		a.fileCursor = 0
+		return
+	}
+	a.fileCursor = clampInt(a.fileCursor, 0, n-1)
+}
+
+func (a *App) visibleHistoryVersions() []core.FileVersion {
+	filter := strings.ToLower(strings.TrimSpace(a.histFilter))
+	out := make([]core.FileVersion, 0, len(a.historyVersions))
+	for _, v := range a.historyVersions {
+		if filter != "" {
+			hay := strings.ToLower(v.SnapRef.Label + " " + v.SnapRef.Snapshot.Name + " " + string(v.Status))
+			if !strings.Contains(hay, filter) {
+				continue
+			}
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (a *App) selectedHistoryVersion() (core.FileVersion, bool) {
+	vers := a.visibleHistoryVersions()
+	if len(vers) == 0 {
+		return core.FileVersion{}, false
+	}
+	idx := clampInt(a.historyCursor, 0, len(vers)-1)
+	return vers[idx], true
+}
+
+func (a *App) clampHistoryCursor() {
+	n := len(a.visibleHistoryVersions())
+	if n == 0 {
+		a.historyCursor = 0
+		return
+	}
+	a.historyCursor = clampInt(a.historyCursor, 0, n-1)
+}
+
+func (a *App) entrySnapPath(snapName, relPath string) string {
+	cleanRel := strings.TrimPrefix(relPath, "/")
+	return filepath.Join(a.tc.Mountpoint, ".zfs", "snapshot", snapName, cleanRel)
+}
+
+func (a *App) entryLivePath(relPath string) string {
+	cleanRel := strings.TrimPrefix(relPath, "/")
+	return filepath.Join(a.tc.Mountpoint, cleanRel)
+}
+
+// Layout & Rendering.
+
+func (a *App) bodyHeight() int {
+	// 1 line header + 1 line status/search + 1 line help bar (if enabled).
+	reserved := 2
+	if a.cfg.UI.ShowHelpBar {
+		reserved++
+	}
+	return maxInt(a.height-reserved, 6)
+}
+
+func (a *App) leftWidth() int {
+	if a.view == viewHistory {
+		w := a.width * 44 / 100
+		return clampInt(w, 34, 56)
+	}
+	w := a.width * 38 / 100
+	return clampInt(w, 28, 52)
+}
+
+func (a *App) resizeViewport() {
+	bodyH := a.bodyHeight()
+	if a.fullscreenPreview {
+		a.previewVP.Width = maxInt(a.width-4, 20)
+		a.previewVP.Height = maxInt(bodyH-3, 4)
+		return
+	}
+	rightW := maxInt(a.width-a.leftWidth()-4, 20)
+	a.previewVP.Width = rightW
+	a.previewVP.Height = maxInt(bodyH-3, 4)
+}
+
+// View renders the entire TUI screen.
+func (a *App) View() string {
+	if a.activeModal != modalNone {
+		return a.renderModalView()
+	}
+
+	header := a.renderHeader()
+	body := a.renderBody()
+	status := a.renderStatusLine()
+
+	parts := []string{header, body, status}
+	if a.cfg.UI.ShowHelpBar {
+		parts = append(parts, a.renderHelpBar())
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (a *App) renderHeader() string {
+	rel := a.tc.RelPath
+	if a.view == viewHistory && a.historyRelPath != "" {
+		rel = a.historyRelPath
+	}
+	if rel == "" {
+		rel = "/"
+	}
+
+	compareStr := "LIVE"
+	if a.view == viewHistory {
+		if ver, ok := a.selectedHistoryVersion(); ok {
+			if a.historyCompareLiv {
+				compareStr = fmt.Sprintf("%s ↔ LIVE", ver.SnapRef.Label)
+			} else {
+				compareStr = fmt.Sprintf("%s ↔ PREV", ver.SnapRef.Label)
+			}
+		} else {
+			compareStr = "HISTORY"
+		}
+	} else if snap, ok := a.selectedSnapshot(); ok {
+		if a.pinnedBaseSnap != "" {
+			compareStr = fmt.Sprintf("%s ↔ BASE(%s)", snap.Label, a.pinnedBaseLabel)
+		} else {
+			compareStr = fmt.Sprintf("%s ↔ LIVE", snap.Label)
+		}
+	}
+
+	modeTag := "WORKSPACE"
+	if a.view == viewHistory {
+		modeTag = "FILE HISTORY"
+	}
+
+	left := fmt.Sprintf("%s  %s:%s  [%s]  %s",
+		headerTitleStyle.Render("zfs-tui"),
+		headerDatasetStyle.Render(a.tc.Dataset),
+		normalRowStyle.Render(rel),
+		dimStyle.Render(modeTag),
+		headerCompareStyle.Render(compareStr),
+	)
+	if a.usedFallback && a.view == viewWorkspace {
+		left += "  " + fallbackBadgeStyle.Render("walk fallback")
+	}
+	return headerBarStyle.Width(a.width).Render(left)
+}
+
+func (a *App) renderBody() string {
+	bodyH := a.bodyHeight()
+	if a.fullscreenPreview {
+		return a.renderPreviewPane(a.width, bodyH)
+	}
+
+	leftW := a.leftWidth()
+	rightW := maxInt(a.width-leftW, 20)
+
+	var leftCol string
+	if a.view == viewHistory {
+		leftCol = a.renderHistoryPane(leftW, bodyH)
+	} else {
+		snapH := maxInt(bodyH/2, 4)
+		filesH := maxInt(bodyH-snapH, 4)
+		snapPane := a.renderSnapshotsPane(leftW, snapH)
+		filesPane := a.renderFilesPane(leftW, filesH)
+		leftCol = lipgloss.JoinVertical(lipgloss.Left, snapPane, filesPane)
+	}
+
+	previewPane := a.renderPreviewPane(rightW, bodyH)
+	return lipgloss.JoinHorizontal(lipgloss.Top, leftCol, previewPane)
+}
+
+func (a *App) renderSnapshotsPane(width, height int) string {
+	innerW := maxInt(width-2, 10)
+	innerH := maxInt(height-2, 2)
+
+	snaps := a.visibleSnapshots()
+	titleText := fmt.Sprintf("1 Snapshots (%d)", len(snaps))
+	if a.changedOnly {
+		titleText += " [changed]"
+	}
+	if a.snapFilter != "" {
+		titleText += fmt.Sprintf(" /%s", a.snapFilter)
+	}
+
+	title := paneTitleInactiveStyle.Render(titleText)
+	boxStyle := inactivePaneStyle
+	if a.focus == paneSnapshots {
+		title = paneTitleActiveStyle.Render(titleText)
+		boxStyle = activePaneStyle
+	}
+
+	listH := maxInt(innerH-1, 1)
+	lines := []string{truncateText(title, innerW)}
+	if len(snaps) == 0 {
+		lines = append(lines, dimStyle.Render("  (no snapshots)"))
+	} else {
+		start, end := visibleWindow(a.snapCursor, len(snaps), listH)
+		dateFmt := a.cfg.UI.DateFormat
+		if dateFmt == "" {
+			dateFmt = "2006-01-02 15:04"
+		}
+		for i := start; i < end; i++ {
+			s := snaps[i]
+			pin := " "
+			if s.Snapshot.Name == a.pinnedBaseSnap {
+				pin = pinBadgeStyle.Render("*")
+			}
+			ts := ""
+			if !s.Snapshot.CreatedAt.IsZero() {
+				ts = s.Snapshot.CreatedAt.Format(dateFmt)
+			}
+			raw := fmt.Sprintf("%s %-7s %s", pin, s.Label, ts)
+			if ts == "" {
+				raw = fmt.Sprintf("%s %-7s %s", pin, s.Label, s.Snapshot.Name)
+			}
+			row := truncateText(raw, innerW)
+			if i == a.snapCursor {
+				lines = append(lines, selectedRowStyle.Width(innerW).Render(row))
+			} else {
+				lines = append(lines, normalRowStyle.Render(row))
+			}
+		}
+	}
+
+	content := strings.Join(lines, "\n")
+	return boxStyle.Width(innerW).Height(innerH).Render(content)
+}
+
+func (a *App) renderFilesPane(width, height int) string {
+	innerW := maxInt(width-2, 10)
+	innerH := maxInt(height-2, 2)
+
+	entries := a.visibleDiffEntries()
+	titleText := fmt.Sprintf("2 Changed Files (%d)", len(entries))
+	if a.fileTreeMode {
+		titleText += " [tree]"
+	}
+	if a.fileFilter != "" {
+		titleText += fmt.Sprintf(" /%s", a.fileFilter)
+	}
+
+	title := paneTitleInactiveStyle.Render(titleText)
+	boxStyle := inactivePaneStyle
+	if a.focus == paneFiles {
+		title = paneTitleActiveStyle.Render(titleText)
+		boxStyle = activePaneStyle
+	}
+
+	listH := maxInt(innerH-1, 1)
+	lines := []string{truncateText(title, innerW)}
+	if len(entries) == 0 {
+		lines = append(lines, dimStyle.Render("  (no changes)"))
+	} else {
+		start, end := visibleWindow(a.fileCursor, len(entries), listH)
+		for i := start; i < end; i++ {
+			e := entries[i]
+			badge := diffKindBadge(e.Kind)
+			displayPath := e.RelPath
+			if a.fileTreeMode {
+				depth := strings.Count(strings.TrimPrefix(e.RelPath, "/"), "/")
+				displayPath = strings.Repeat("  ", depth) + filepath.Base(e.RelPath)
+			}
+			if e.Kind == backend.DiffRenamed && e.OldPath != "" {
+				displayPath = fmt.Sprintf("%s -> %s", e.OldPath, e.RelPath)
+			}
+			rowText := fmt.Sprintf("%s %s", badge, truncateText(displayPath, maxInt(innerW-3, 4)))
+			if i == a.fileCursor {
+				lines = append(lines, selectedRowStyle.Width(innerW).Render(rowText))
+			} else {
+				lines = append(lines, normalRowStyle.Render(rowText))
+			}
+		}
+	}
+
+	content := strings.Join(lines, "\n")
+	return boxStyle.Width(innerW).Height(innerH).Render(content)
+}
+
+func (a *App) renderHistoryPane(width, height int) string {
+	innerW := maxInt(width-2, 10)
+	innerH := maxInt(height-2, 2)
+
+	vers := a.visibleHistoryVersions()
+	titleText := fmt.Sprintf("File History (%d)", len(vers))
+	if a.histFilter != "" {
+		titleText += fmt.Sprintf(" /%s", a.histFilter)
+	}
+
+	title := paneTitleInactiveStyle.Render(titleText)
+	boxStyle := inactivePaneStyle
+	if a.focus != panePreview {
+		title = paneTitleActiveStyle.Render(titleText)
+		boxStyle = activePaneStyle
+	}
+
+	listH := maxInt(innerH-1, 1)
+	lines := []string{truncateText(title, innerW)}
+	if a.historyLoading {
+		lines = append(lines, dimStyle.Render("  Loading history..."))
+	} else if len(vers) == 0 {
+		lines = append(lines, dimStyle.Render("  (no versions found)"))
+	} else {
+		start, end := visibleWindow(a.historyCursor, len(vers), listH)
+		dateFmt := a.cfg.UI.DateFormat
+		if dateFmt == "" {
+			dateFmt = "2006-01-02 15:04"
+		}
+		for i := start; i < end; i++ {
+			v := vers[i]
+			badge := changeStatusBadge(v.Status)
+			ts := ""
+			if !v.SnapRef.Snapshot.CreatedAt.IsZero() {
+				ts = v.SnapRef.Snapshot.CreatedAt.Format(dateFmt)
+			}
+			delta := formatSizeDelta(v.SizeDelta)
+			folded := ""
+			if v.Collapsed > 0 {
+				folded = dimStyle.Render(fmt.Sprintf(" (%d folded)", v.Collapsed))
+			}
+			row := fmt.Sprintf("%s %-6s %s %s%s", badge, v.SnapRef.Label, ts, delta, folded)
+			if i == a.historyCursor {
+				lines = append(lines, selectedRowStyle.Width(innerW).MaxWidth(innerW).Render(row))
+			} else {
+				lines = append(lines, normalRowStyle.MaxWidth(innerW).Render(row))
+			}
+		}
+	}
+
+	content := strings.Join(lines, "\n")
+	return boxStyle.Width(innerW).Height(innerH).Render(content)
+}
+
+func (a *App) renderPreviewPane(width, height int) string {
+	innerW := maxInt(width-2, 10)
+	innerH := maxInt(height-2, 2)
+
+	modeLabel := "DIFF"
+	if a.previewMode == core.DiffModeRaw {
+		modeLabel = "RAW"
+	}
+	titleText := fmt.Sprintf("3 Preview [%s]", modeLabel)
+	if a.previewResult.Renderer != "" {
+		titleText += fmt.Sprintf(" (%s)", a.previewResult.Renderer)
+	}
+	if a.fullscreenPreview {
+		titleText += " [ZOOM]"
+	}
+	if a.previewLoading {
+		titleText += " ..."
+	}
+
+	title := paneTitleInactiveStyle.Render(titleText)
+	boxStyle := inactivePaneStyle
+	if a.focus == panePreview {
+		title = paneTitleActiveStyle.Render(titleText)
+		boxStyle = activePaneStyle
+	}
+
+	a.previewVP.Width = innerW
+	a.previewVP.Height = maxInt(innerH-1, 1)
+
+	content := truncateText(title, innerW) + "\n" + a.previewVP.View()
+	return boxStyle.Width(innerW).Height(innerH).Render(content)
+}
+
+func (a *App) renderStatusLine() string {
+	if a.searching {
+		return headerBarStyle.Width(a.width).Render(a.searchInput.View())
+	}
+	if a.pendingKey != "" {
+		return statusInfoStyle.Width(a.width).Render(fmt.Sprintf("Key chord: %s ...", a.pendingKey))
+	}
+	if a.statusErr != "" {
+		return statusErrorStyle.Width(a.width).Render("Error: " + truncateText(a.statusErr, maxInt(a.width-10, 10)))
+	}
+	if a.statusMsg != "" {
+		return statusInfoStyle.Width(a.width).Render(truncateText(a.statusMsg, maxInt(a.width-2, 10)))
+	}
+	return dimStyle.Width(a.width).Render("")
+}
+
+func (a *App) renderHelpBar() string {
+	items := a.cfg.Keymap.HelpItems(a.activeScopes()...)
+	var parts []string
+	usedW := 1
+	sep := helpSepStyle.Render("  │  ")
+	sepW := lipgloss.Width(sep)
+
+	for _, item := range items {
+		if len(item.Keys) == 0 {
+			continue
+		}
+		seg := helpKeyStyle.Render(item.Keys[0]) + " " + helpDescStyle.Render(item.ShortDesc)
+		segW := lipgloss.Width(seg)
+		addW := segW
+		if len(parts) > 0 {
+			addW += sepW
+		}
+		if usedW+addW > a.width {
+			break
+		}
+		parts = append(parts, seg)
+		usedW += addW
+	}
+	return " " + strings.Join(parts, sep)
+}
+
+// Utility helpers.
+
+func visibleWindow(cursor, total, height int) (int, int) {
+	if total <= height {
+		return 0, total
+	}
+	start := cursor - height/2
+	if start < 0 {
+		start = 0
+	}
+	if start+height > total {
+		start = total - height
+	}
+	return start, start + height
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

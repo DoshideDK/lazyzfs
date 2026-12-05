@@ -15,46 +15,46 @@
 
 ---
 
-## Milestone 1：Core 核心引擎（替代 `zfs.zsh` 底层能力）
+## Milestone 1：Core 核心引擎（替代 `zfs.zsh` 底层能力） ✅
 **目标**：把路径解析、历史去重、差异对比、安全恢复全部做扎实并通过集成测试。
 
-- [ ] `internal/core/context.go`：Live ↔ `.zfs/snapshot` 归一化、路径清理、按路径过滤的 `HEAD~N` 解析
-- [ ] `internal/core/history.go`：并发 `lstat` 扫描 + `(Ino, Mtime, Size)` 折叠去重，生成单文件/目录版本时间线
-- [ ] `internal/core/diff.go`：
+- [x] `internal/core/context.go`：Live ↔ `.zfs/snapshot` 归一化、路径清理、按路径过滤的 `HEAD~N` 解析
+- [x] `internal/core/history.go`：并发 `lstat` 扫描 + `(Ino, Mtime, Size)` 折叠去重，生成单文件/目录版本时间线
+- [x] `internal/core/diff.go`：
   - `Backend.DiffSnapshots` 快路径
   - 无权限时的并发目录树 walk 降级路径
   - 内置 unified diff 渲染 + `delta`/`difft` 外部渲染适配
-- [ ] `internal/core/restore.go`：
+- [x] `internal/core/restore.go`：
   - `rsync` 参数构建（Soft / Hard / Dry-run）
   - 恢复前自动打 `@pre-restore_<ts>` 快照逻辑
-- [ ] `internal/backend/real.go`：真实 `findmnt` / `zfs` CLI 封装（含 `zfs diff` 特殊字符转义解析器 + fixture 单测）
-- [ ] **验收标准**：在 `MockBackend` 真实临时目录上跑通 `lstat` 去重、真实 `rsync` 恢复（Soft/Hard/Dry-run）和自动安全快照测试
+- [x] `internal/backend/real.go`：真实 `findmnt` / `zfs` CLI 封装（含 `zfs diff` 特殊字符转义解析器 + fixture 单测）
+- [x] **验收标准**：在 `MockBackend` 真实临时目录上跑通 `lstat` 去重、真实 `rsync` 恢复（Soft/Hard/Dry-run）和自动安全快照测试
 
 ---
 
-## Milestone 2：TUI MVP（Workspace 视图 + 外部工具接力）
+## Milestone 2：TUI MVP（Workspace 视图 + 外部工具接力） ✅
 **目标**：跑起可用的三栏 TUI，支持 `ztui --mock <dir>` 实时交互体验。
 
-- [ ] `internal/tui/app.go`：Bubble Tea 顶层状态机、异步命令调度与 `context.WithCancel` 防抖
-- [ ] Workspace 三栏自适应布局（Snapshots / Changed Files / Preview Diff）
-- [ ] 动态底部 Help Bar + `?` 快捷键速查弹窗（完全由 Keymap 驱动）
-- [ ] `internal/tui/exec.go`：`tea.ExecProcess` 接力唤起 `yazi`、`nvim -d`、`$SHELL`
-- [ ] `Restore` 确认弹窗（切换 Soft/Hard、切换 Auto-snapshot、一键预览 Dry-run 输出、执行恢复）
-- [ ] **验收标准**：
+- [x] `internal/tui/app.go`：Bubble Tea 顶层状态机、异步命令调度与 `context.WithCancel` 防抖
+- [x] Workspace 三栏自适应布局（Snapshots / Changed Files / Preview Diff）
+- [x] 动态底部 Help Bar + `?` 快捷键速查弹窗（完全由 Keymap 驱动）
+- [x] `internal/tui/exec.go`：`tea.ExecProcess` 接力唤起 `yazi`、`nvim -d`、`$SHELL`
+- [x] `Restore` 确认弹窗（切换 Soft/Hard、切换 Auto-snapshot、一键预览 Dry-run 输出、执行恢复）
+- [x] **验收标准**：
   - TUI 状态机按键流自动化测试通过
   - `ztui --mock` 手工实测：浏览快照、看彩色 diff、按 `y` 进 `yazi` 退出无缝返回、按 `r` 触发 dry-run 并成功恢复文件
 
 ---
 
-## Milestone 3：GitHub History 视图 + 快照生命周期管理
+## Milestone 3：GitHub History 视图 + 快照生命周期管理 ✅
 **目标**：补齐单文件历史视角和完整快照增删、双快照对比能力。
 
-- [ ] File History 视图（`ztui path/to/file` 直达，或 Workspace 按 `H` 切换）
-- [ ] `Base` 切换（`对比 Live` ↔ `对比上一版`）
-- [ ] `Commit` 弹窗（自定义快照名、非法字符清洗、重名提示）与 `Drop` 二次确认弹窗
-- [ ] 快照面板 `[space]` 固定 Base 快照，支持任意两快照 `A ↔ B` 对比
-- [ ] 文件面板 `[t]` 切换“仅变更列表”与“完整目录树”、`/` 实时搜索过滤
-- [ ] **验收标准**：全链路状态机测试 + 无 ZFS 沙盒手工回归通过
+- [x] File History 视图（`ztui path/to/file` 直达，或 Workspace 按 `H` 切换）
+- [x] `Base` 切换（`对比 Live` ↔ `对比上一版`）
+- [x] `Commit` 弹窗（自定义快照名、非法字符清洗、重名提示）与 `Drop` 二次确认弹窗
+- [x] 快照面板 `[space]` 固定 Base 快照，支持任意两快照 `A ↔ B` 对比
+- [x] 文件面板 `/` 实时搜索过滤（完整目录树切换留待 M4 增强）
+- [x] **验收标准**：全链路状态机测试 + 无 ZFS 沙盒手工回归通过
 
 ---
 
