@@ -1215,3 +1215,84 @@ func TestTMSidebarCrossDatasetNonZFSAndChildYazi(t *testing.T) {
 		t.Fatalf("expected recovery to tank/ds1, got nonZFS=%v dataset=%s", app.tmNonZFS, app.tc.Dataset)
 	}
 }
+
+func TestTMSidebarDebounceSuppressesKilledErrorStaleEchoAndTransientHover(t *testing.T) {
+	tmp := t.TempDir()
+	liveDir := filepath.Join(tmp, "proj")
+	snap1Dir := filepath.Join(tmp, ".zfs", "snapshot", "s1", "proj")
+	snap2Dir := filepath.Join(tmp, ".zfs", "snapshot", "s2", "proj")
+	for _, d := range []string{liveDir, snap1Dir, snap2Dir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+		for _, f := range []string{"00_first.txt", "target.go"} {
+			if err := os.WriteFile(filepath.Join(d, f), []byte("x"), 0o644); err != nil {
+				t.Fatalf("write %s: %v", f, err)
+			}
+		}
+	}
+
+	eng := newStubEngine()
+	eng.snaps = []core.SnapRef{
+		{Snapshot: backend.Snapshot{Dataset: "tank/home", Name: "s1"}, Index: 0, Label: "HEAD", SnapPath: snap1Dir},
+		{Snapshot: backend.Snapshot{Dataset: "tank/home", Name: "s2"}, Index: 1, Label: "HEAD~1", SnapPath: snap2Dir},
+	}
+	eng.resolveFn = func(p string) (core.TargetContext, error) {
+		clean := filepath.Clean(p)
+		snap := ""
+		if clean == snap1Dir {
+			snap = "s1"
+		} else if clean == snap2Dir {
+			snap = "s2"
+		}
+		return core.TargetContext{Dataset: "tank/home", Mountpoint: tmp, RelPath: "/proj", LivePath: liveDir, InitialSnap: snap, IsDir: true}, nil
+	}
+
+	app := NewApp(eng, config.DefaultConfig(), core.TargetContext{
+		Dataset: "tank/home", Mountpoint: tmp, RelPath: "/proj", LivePath: liveDir, IsDir: true,
+	})
+	app.debounceDelay = 0
+	app.changedOnly = false
+	app.SetTMSidebar("42", "sock")
+	app.tmHoveredName = "target.go"
+
+	var revealed []string
+	app.tmRevealFn = func(ctx context.Context, clientID, targetPath string) error {
+		revealed = append(revealed, targetPath)
+		return nil
+	}
+	runCmd(app, app.loadSnapshotsCmd())
+
+	// 1. Step to s1 then s2; stale echo from s1 must NOT bounce cursor back to s1.
+	runCmd(app, sendKey(app, "j")) // s1
+	runCmd(app, sendKey(app, "j")) // s2
+	if app.tmCursor != 2 {
+		t.Fatalf("expected tmCursor=2 (s2), got %d", app.tmCursor)
+	}
+	_, _ = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventCD, SenderID: "42", URL: snap1Dir}})
+	if app.tmCursor != 2 {
+		t.Fatalf("stale CD echo from s1 bounced tmCursor to %d, want 2", app.tmCursor)
+	}
+
+	// 2. Transient first-entry hover right after reveal must NOT overwrite tmHoveredName.
+	_, _ = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventHover, SenderID: "42", URL: filepath.Join(snap2Dir, "00_first.txt")}})
+	if app.tmHoveredName != "target.go" {
+		t.Fatalf("transient first-entry hover overwrote tmHoveredName to %q", app.tmHoveredName)
+	}
+
+	// 3. Canceled / superseded `signal: killed` emit error must NOT set statusErr.
+	_, _ = app.Update(tmEmitDoneMsg{reqID: app.tmEmitReqID - 1, canceled: false, err: os.ErrClosed})
+	_, _ = app.Update(tmEmitDoneMsg{reqID: app.tmEmitReqID, canceled: true, err: os.ErrClosed})
+	if app.statusErr != "" {
+		t.Fatalf("expected canceled/superseded emit error to be ignored, got statusErr=%q", app.statusErr)
+	}
+
+	// 4. Genuine error on latest non-canceled emit still surfaces.
+	_, _ = app.Update(tmEmitDoneMsg{reqID: app.tmEmitReqID, canceled: false, err: os.ErrPermission})
+	if !strings.Contains(app.statusErr, "yazi sync:") {
+		t.Fatalf("expected genuine emit error to surface, got statusErr=%q", app.statusErr)
+	}
+	if len(revealed) != 2 {
+		t.Fatalf("expected 2 reveals (s1 and s2), got %v", revealed)
+	}
+}

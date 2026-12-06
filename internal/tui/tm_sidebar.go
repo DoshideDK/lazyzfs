@@ -115,6 +115,59 @@ func (a *App) onTMSnapshotsLoaded() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+const (
+	tmEmitEchoTTL        = 1500 * time.Millisecond
+	tmPendingRevealGrace = 600 * time.Millisecond
+)
+
+func (a *App) effectiveTMDebounceDelay() time.Duration {
+	// Respect debounceDelay == 0 (used by unit tests for synchronous execution).
+	if a.debounceDelay <= 0 {
+		return 0
+	}
+	if a.tmDebounceDelay > 0 {
+		return a.tmDebounceDelay
+	}
+	return a.debounceDelay
+}
+
+func (a *App) recordTMEmitPath(cleanDir string) {
+	if cleanDir == "" {
+		return
+	}
+	now := time.Now()
+	if a.tmRecentEmits == nil {
+		a.tmRecentEmits = make(map[string]time.Time)
+	}
+	for k, ts := range a.tmRecentEmits {
+		if now.Sub(ts) > tmEmitEchoTTL {
+			delete(a.tmRecentEmits, k)
+		}
+	}
+	a.tmRecentEmits[cleanDir] = now
+}
+
+func (a *App) isRecentTMEmitEcho(cleanDir string) bool {
+	if cleanDir == "" {
+		return false
+	}
+	if a.tmLastEmittedPath != "" && cleanDir == a.tmLastEmittedPath {
+		return true
+	}
+	if a.tmRecentEmits == nil {
+		return false
+	}
+	ts, ok := a.tmRecentEmits[cleanDir]
+	if !ok {
+		return false
+	}
+	if time.Since(ts) <= tmEmitEchoTTL {
+		return true
+	}
+	delete(a.tmRecentEmits, cleanDir)
+	return false
+}
+
 func (a *App) onTMChangedSnapsLoaded(prevSnapName string) tea.Cmd {
 	if a.tmCursor == 0 {
 		return nil
@@ -129,22 +182,23 @@ func (a *App) onTMChangedSnapsLoaded(prevSnapName string) tea.Cmd {
 		}
 	}
 	a.clampTMCursor()
-	return a.emitSelectedTMDirCmd()
+	return a.scheduleTMEmit()
 }
 
 func (a *App) scheduleTMEmit() tea.Cmd {
 	if a.activeTMYaziID() == "" || a.tmNonZFS {
 		return nil
 	}
-	if a.debounceDelay <= 0 {
+	delay := a.effectiveTMDebounceDelay()
+	if delay <= 0 {
 		return a.emitSelectedTMDirCmd()
 	}
 	if a.tmEmitCancel != nil {
 		a.tmEmitCancel()
+		a.tmEmitCancel = nil
 	}
 	a.tmEmitDebounceID++
 	id := a.tmEmitDebounceID
-	delay := a.debounceDelay
 	return tea.Tick(delay, func(time.Time) tea.Msg {
 		return tmEmitDebounceMsg{id: id}
 	})
@@ -159,31 +213,56 @@ func (a *App) emitSelectedTMDirCmd() tea.Cmd {
 	if targetDir == "" {
 		return nil
 	}
+
+	cleanTarget := filepath.Clean(targetDir)
+	cleanReveal := ""
+	if revealPath != "" {
+		cleanReveal = filepath.Clean(revealPath)
+	}
+
+	// Skip redundant emit when already synced to the exact same target & reveal path.
+	if cleanTarget == a.tmLastEmittedPath && cleanReveal == a.tmLastEmittedReveal {
+		return nil
+	}
+
 	if a.tmEmitCancel != nil {
 		a.tmEmitCancel()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	a.tmEmitCancel = cancel
+	a.tmEmitReqID++
+	reqID := a.tmEmitReqID
 
-	cleanTarget := filepath.Clean(targetDir)
 	a.tmLastEmittedPath = cleanTarget
+	a.tmLastEmittedReveal = cleanReveal
+	a.recordTMEmitPath(cleanTarget)
+
 	if isFallback {
 		a.tmFallbackDir = cleanTarget
 		a.tmFallbackAutoHover = ""
+		a.tmPendingRevealDir = ""
+		a.tmPendingRevealName = ""
 	} else {
 		a.tmFallbackDir = ""
 		a.tmFallbackAutoHover = ""
+		if cleanReveal != "" {
+			a.tmPendingRevealDir = cleanTarget
+			a.tmPendingRevealName = filepath.Base(cleanReveal)
+			a.tmPendingRevealUntil = time.Now().Add(tmPendingRevealGrace)
+		} else {
+			a.tmPendingRevealDir = ""
+			a.tmPendingRevealName = ""
+		}
 	}
 
 	emitFn := a.tmEmitFn
 	revealFn := a.tmRevealFn
 
-	if revealPath != "" && revealFn != nil {
-		cleanReveal := filepath.Clean(revealPath)
+	if cleanReveal != "" && revealFn != nil {
 		return func() tea.Msg {
 			defer cancel()
 			err := revealFn(ctx, clientID, cleanReveal)
-			return tmEmitDoneMsg{err: err}
+			return tmEmitDoneMsg{reqID: reqID, canceled: ctx.Err() != nil, err: err}
 		}
 	}
 	if emitFn == nil {
@@ -193,7 +272,7 @@ func (a *App) emitSelectedTMDirCmd() tea.Cmd {
 	return func() tea.Msg {
 		defer cancel()
 		err := emitFn(ctx, clientID, cleanTarget)
-		return tmEmitDoneMsg{err: err}
+		return tmEmitDoneMsg{reqID: reqID, canceled: ctx.Err() != nil, err: err}
 	}
 }
 
@@ -294,8 +373,8 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 		return nil
 	}
 	cleanDir := filepath.Clean(dir)
-	// Ignore echo from our own `ya emit-to` cd/reveal call to prevent feedback loops.
-	if a.tmLastEmittedPath != "" && cleanDir == a.tmLastEmittedPath {
+	// Ignore echoes from our own recent `ya emit-to` cd/reveal calls to prevent cursor bounce.
+	if a.isRecentTMEmitEcho(cleanDir) {
 		return nil
 	}
 
@@ -312,6 +391,9 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 		a.tmFallbackDir = ""
 		a.tmFallbackAutoHover = ""
 		a.tmLastEmittedPath = ""
+		a.tmLastEmittedReveal = ""
+		a.tmPendingRevealDir = ""
+		a.tmPendingRevealName = ""
 		a.statusMsg = "Non-ZFS path"
 		return nil
 	}
@@ -334,6 +416,9 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 		a.tmFallbackDir = ""
 		a.tmFallbackAutoHover = ""
 		a.tmLastEmittedPath = ""
+		a.tmLastEmittedReveal = ""
+		a.tmPendingRevealDir = ""
+		a.tmPendingRevealName = ""
 		a.statusMsg = fmt.Sprintf("Dataset: %s (%s)", newTC.Dataset, newTC.LivePath)
 		return a.loadSnapshotsCmd()
 	}
@@ -373,6 +458,18 @@ func (a *App) processTMYaziHover(hoveredPath string) {
 	dir := filepath.Dir(cleanPath)
 	base := filepath.Base(cleanPath)
 	if base == "" || base == "." || base == "/" {
+		return
+	}
+
+	if a.tmPendingRevealDir != "" && dir == a.tmPendingRevealDir && time.Now().Before(a.tmPendingRevealUntil) {
+		if base == a.tmPendingRevealName {
+			// Reveal landed on the intended item; clear pending guard and accept.
+			a.tmPendingRevealDir = ""
+			a.tmPendingRevealName = ""
+			a.tmHoveredName = base
+			return
+		}
+		// Suppress transient first-entry auto-hover emitted by Yazi right before reveal lands.
 		return
 	}
 

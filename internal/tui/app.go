@@ -80,7 +80,9 @@ type tmYaziEventMsg struct {
 }
 
 type tmEmitDoneMsg struct {
-	err error
+	reqID    int
+	canceled bool
+	err      error
 }
 
 // RunOptions configures TUI startup behavior.
@@ -217,26 +219,33 @@ type App struct {
 	historyCancel context.CancelFunc
 
 	// Time Machine embedded-Yazi sidebar state.
-	tmSidebar           bool
-	tmYaziID            string
-	tmActiveYaziID      string // tracks active Yazi client ID (primary or child Yazi inside right pane)
-	tmTmuxSocket        string
-	tmTmuxPane          string
-	tmNonZFS            bool   // true when Yazi navigated outside any ZFS dataset
-	tmNonZFSDir         string // last non-ZFS directory observed from Yazi/shell
-	tmCursor            int    // 0 = LIVE, 1..N = visibleSnapshots()[idx-1]
-	tmLastEmittedPath   string
-	tmHoveredName       string // basename of currently hovered file/dir in Yazi for file-level reveal across snapshots
-	tmFallbackDir       string // dir emitted via fallback cd when target file/dir was missing in snapshot
-	tmFallbackAutoHover string // first auto-hovered basename in tmFallbackDir (ignored to preserve tmHoveredName)
-	tmEmitFn            func(ctx context.Context, clientID, targetDir string) error
-	tmRevealFn          func(ctx context.Context, clientID, targetPath string) error
-	tmQuitFn            func(ctx context.Context, clientID string) error
-	tmFocusRightFn      func(tmuxSocket, tmuxPane string) error
-	tmEventCh           chan tm.YaziEvent
-	tmWatchCancel       context.CancelFunc
-	tmEmitCancel        context.CancelFunc
-	tmEmitDebounceID    int
+	tmSidebar            bool
+	tmYaziID             string
+	tmActiveYaziID       string // tracks active Yazi client ID (primary or child Yazi inside right pane)
+	tmTmuxSocket         string
+	tmTmuxPane           string
+	tmNonZFS             bool   // true when Yazi navigated outside any ZFS dataset
+	tmNonZFSDir          string // last non-ZFS directory observed from Yazi/shell
+	tmCursor             int    // 0 = LIVE, 1..N = visibleSnapshots()[idx-1]
+	tmLastEmittedPath    string
+	tmLastEmittedReveal  string
+	tmRecentEmits        map[string]time.Time // recently emitted target dirs (TTL) to ignore stale CD echoes
+	tmPendingRevealDir   string               // dir awaiting reveal completion (suppress transient first-item hover)
+	tmPendingRevealName  string
+	tmPendingRevealUntil time.Time
+	tmHoveredName        string // basename of currently hovered file/dir in Yazi for file-level reveal across snapshots
+	tmFallbackDir        string // dir emitted via fallback cd when target file/dir was missing in snapshot
+	tmFallbackAutoHover  string // first auto-hovered basename in tmFallbackDir (ignored to preserve tmHoveredName)
+	tmDebounceDelay      time.Duration
+	tmEmitFn             func(ctx context.Context, clientID, targetDir string) error
+	tmRevealFn           func(ctx context.Context, clientID, targetPath string) error
+	tmQuitFn             func(ctx context.Context, clientID string) error
+	tmFocusRightFn       func(tmuxSocket, tmuxPane string) error
+	tmEventCh            chan tm.YaziEvent
+	tmWatchCancel        context.CancelFunc
+	tmEmitCancel         context.CancelFunc
+	tmEmitDebounceID     int
+	tmEmitReqID          int
 
 	// Mouse double-click tracking.
 	lastClickTime time.Time
@@ -289,6 +298,8 @@ func NewApp(engine core.Engine, cfg *config.Config, tc core.TargetContext) *App 
 		previewMode:       core.DiffModeUnified,
 		historyRelPath:    historyRelPath,
 		historyCompareLiv: true,
+		tmDebounceDelay:   160 * time.Millisecond,
+		tmRecentEmits:     make(map[string]time.Time),
 		tmEmitFn:          tm.EmitYaziCD,
 		tmRevealFn:        tm.EmitYaziReveal,
 		tmQuitFn:          tm.EmitYaziQuit,
@@ -403,6 +414,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case tmEmitDoneMsg:
+		// Ignore errors from superseded or canceled `ya emit-to` calls (e.g. `signal: killed`
+		// when holding `[` or `]` cancels an in-flight emit subprocess).
+		if msg.reqID != a.tmEmitReqID || msg.canceled {
+			return a, nil
+		}
 		if msg.err != nil && !errors.Is(msg.err, context.Canceled) {
 			a.statusErr = fmt.Sprintf("yazi sync: %v", msg.err)
 		}
