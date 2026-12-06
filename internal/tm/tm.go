@@ -227,12 +227,19 @@ func BuildTmuxConf() string {
 
 // BuildTmuxConfWithNested returns an isolated tmux configuration that never intercepts outer tmux
 // prefixes or Alt+h/j/k/l navigation keys, hides the status bar, eliminates Esc delay,
-// disables terminal/window title mutations, enables allow-passthrough and extended-keys so Yazi
-// (and zoxide/fzf/nvim spawned via ui.hide) never stall on terminal capability queries, and only
-// intercepts [ / ] / Q when focus is on the sidebar or Yazi itself (passing them through inside
-// nvim, fzf, zoxide, or subshells).
-func BuildTmuxConfWithNested(_ bool) string {
+// disables terminal/window title mutations, enables extended-keys, and only intercepts [ / ] / Q
+// when focus is on the sidebar or Yazi itself (passing them through inside nvim, fzf, zoxide, or
+// subshells).
+//
+// CRITICAL: When nested inside an outer tmux/screen (including SSH from local tmux where $TERM is
+// tmux-*/screen-*), allow-passthrough MUST remain OFF. Otherwise inner tmux unwraps Yazi's DCS
+// tmux passthrough into raw Kitty Graphics APC sequences (`\x1b_Gi=...,a=q,...\x1b\\`), which
+// leak into the outer tmux as garbage window titles/text.
+func BuildTmuxConfWithNested(nested bool) string {
 	passthroughLine := `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough on'`
+	if nested {
+		passthroughLine = `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough off'`
+	}
 	extendedKeysLine := `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 302 ]' 'set -s extended-keys on; set -g extended-keys-format csi-u'`
 	yaziOrSidebarCond := `#{||:#{==:#{pane_index},0},#{==:#{pane_current_command},yazi}}`
 	return strings.Join([]string{
@@ -259,7 +266,8 @@ func BuildTmuxConfWithNested(_ bool) string {
 		fmt.Sprintf("bind-key -n ] if-shell -F '%s' 'send-keys -t tm:0.0 k' 'send-keys ]'", yaziOrSidebarCond),
 		// Q quits Time Machine and writes CWDFile only when focus is on sidebar or Yazi.
 		fmt.Sprintf("bind-key -n Q if-shell -F '%s' 'send-keys -t tm:0.0 Q' 'send-keys Q'", yaziOrSidebarCond),
-		// Keep passthrough & extended-keys enabled so Yazi/fzf/nvim don't stall waiting for terminal query timeouts.
+		// Only enable passthrough when NOT nested inside an outer tmux/screen so Yazi's Kitty APC probes
+		// never leak as raw text/title garbage into an outer tmux session.
 		passthroughLine,
 		extendedKeysLine,
 		// Exiting either pane cleanly closes the entire Time Machine session.

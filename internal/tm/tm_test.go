@@ -35,8 +35,8 @@ func TestBuildTmuxConfDisablesPrefixAndAvoidsAltHJKL(t *testing.T) {
 	}
 
 	nestedConf := BuildTmuxConfWithNested(true)
-	if !strings.Contains(nestedConf, "allow-passthrough on") {
-		t.Errorf("expected nested tmux conf to keep allow-passthrough on to avoid terminal probe stalls, got:\n%s", nestedConf)
+	if !strings.Contains(nestedConf, "allow-passthrough off") || strings.Contains(nestedConf, "allow-passthrough on") {
+		t.Errorf("expected nested tmux conf to disable allow-passthrough, got:\n%s", nestedConf)
 	}
 
 	if !IsInsideMultiplexer(func(k string) string {
@@ -257,5 +257,45 @@ func TestParseProcStatAndSenderID(t *testing.T) {
 	ev, ok := ParseYaSubEventLine(`cd,0,55555,{"tab":1,"url":"/mnt/tank/other"}`, "")
 	if !ok || ev.SenderID != "55555" || ev.URL != "/mnt/tank/other" {
 		t.Fatalf("ParseYaSubEventLine wildcard = (%+v, %v)", ev, ok)
+	}
+}
+
+// TestNestedTmuxNoEscapeSequenceLeakRegression guards against a recurring regression where
+// nested tmux (including SSH from local tmux with TERM=tmux-256color) enables allow-passthrough
+// or title mutations, causing Yazi's Kitty Graphics APC probes (\x1b_Gi=...,a=q,...\x1b\\) to
+// leak into the outer tmux as garbage window titles.
+func TestNestedTmuxNoEscapeSequenceLeakRegression(t *testing.T) {
+	// 1. Direct terminal may enable passthrough.
+	direct := BuildTmuxConfWithNested(false)
+	if !strings.Contains(direct, "allow-passthrough on") {
+		t.Fatalf("direct terminal tmux conf should enable allow-passthrough")
+	}
+
+	// 2. Nested multiplexer MUST disable allow-passthrough AND disable all title mutations.
+	nested := BuildTmuxConfWithNested(true)
+	for _, mustContain := range []string{
+		"allow-passthrough off",
+		"set -g set-titles off",
+		"set -g allow-rename off",
+		"set -g automatic-rename off",
+	} {
+		if !strings.Contains(nested, mustContain) {
+			t.Errorf("nested tmux conf missing anti-leak setting %q:\n%s", mustContain, nested)
+		}
+	}
+	if strings.Contains(nested, "allow-passthrough on") {
+		t.Errorf("REGRESSION: nested tmux conf MUST NOT enable allow-passthrough on (leaks Kitty APC sequences to outer tmux)")
+	}
+
+	// 3. SSH from local tmux (TMUX unset, TERM=tmux-256color or screen-256color) MUST be detected as nested.
+	for _, term := range []string{"tmux-256color", "tmux", "screen-256color", "screen"} {
+		if !IsInsideMultiplexer(func(k string) string {
+			if k == "TERM" {
+				return term
+			}
+			return ""
+		}) {
+			t.Errorf("IsInsideMultiplexer must return true for TERM=%q (SSH from local multiplexer)", term)
+		}
 	}
 }

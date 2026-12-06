@@ -1186,6 +1186,9 @@ func TestTMSidebarCrossDatasetNonZFSAndChildYazi(t *testing.T) {
 	if len(app.snapshots) != 1 || app.snapshots[0].Snapshot.Name != "ds2_snap1" {
 		t.Fatalf("expected tank/ds2 snapshots loaded, got %+v", app.snapshots)
 	}
+	if !strings.Contains(app.statusMsg, ds2Sub) {
+		t.Fatalf("expected statusMsg to display full live path %q (not ambiguous relpath), got %q", ds2Sub, app.statusMsg)
+	}
 
 	// 2. Child Yazi inside subshell emits CD with new SenderID -> activeYaziID switches to child.
 	_, cmd = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventCD, SenderID: "2002", URL: ds2Sub}})

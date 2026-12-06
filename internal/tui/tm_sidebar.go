@@ -334,7 +334,7 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 		a.tmFallbackDir = ""
 		a.tmFallbackAutoHover = ""
 		a.tmLastEmittedPath = ""
-		a.statusMsg = fmt.Sprintf("Dataset: %s (%s)", newTC.Dataset, displayRelOrRoot(newTC.RelPath))
+		a.statusMsg = fmt.Sprintf("Dataset: %s (%s)", newTC.Dataset, newTC.LivePath)
 		return a.loadSnapshotsCmd()
 	}
 
@@ -347,7 +347,7 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 		a.tmHoveredName = ""
 		a.tmFallbackDir = ""
 		a.tmFallbackAutoHover = ""
-		a.statusMsg = fmt.Sprintf("Synced: %s", displayRelOrRoot(newTC.RelPath))
+		a.statusMsg = fmt.Sprintf("Synced: %s", newTC.LivePath)
 		return a.loadSnapshotsCmd()
 	}
 
@@ -467,7 +467,10 @@ func (a *App) renderTMHeader() string {
 		)
 		return headerBarStyle.Width(a.width).Render(title)
 	}
-	rel := displayRelOrRoot(a.tc.RelPath)
+	pathLabel := a.tc.LivePath
+	if pathLabel == "" {
+		pathLabel = displayRelOrRoot(a.tc.RelPath)
+	}
 	curLabel := "LIVE"
 	if snap, ok := a.selectedSnapshot(); ok {
 		curLabel = snap.Label
@@ -475,7 +478,7 @@ func (a *App) renderTMHeader() string {
 	title := fmt.Sprintf("%s %s %s",
 		headerTitleStyle.Render("⏱ TM"),
 		headerCompareStyle.Render(curLabel),
-		dimStyle.Render(truncateText(rel, maxInt(a.width-lipgloss.Width(curLabel)-8, 6))),
+		dimStyle.Render(truncateText(pathLabel, maxInt(a.width-lipgloss.Width(curLabel)-8, 6))),
 	)
 	return headerBarStyle.Width(a.width).Render(title)
 }
