@@ -32,6 +32,8 @@ type stubEngine struct {
 	lastExecOpts   *core.RestoreOptions
 	diffCalls      []string
 	previewCalls   []previewCall
+	resolveFn      func(path string) (core.TargetContext, error)
+	listSnapsFn    func(tc core.TargetContext) ([]core.SnapRef, error)
 }
 
 type previewCall struct {
@@ -105,6 +107,9 @@ func newStubEngine() *stubEngine {
 }
 
 func (s *stubEngine) ResolveContext(path string) (core.TargetContext, error) {
+	if s.resolveFn != nil {
+		return s.resolveFn(path)
+	}
 	return core.TargetContext{
 		Dataset:    "tank/home",
 		Mountpoint: "/home",
@@ -115,6 +120,9 @@ func (s *stubEngine) ResolveContext(path string) (core.TargetContext, error) {
 }
 
 func (s *stubEngine) ListFilteredSnapshots(ctx context.Context, tc core.TargetContext) ([]core.SnapRef, error) {
+	if s.listSnapsFn != nil {
+		return s.listSnapsFn(tc)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]core.SnapRef, len(s.snaps))
@@ -908,7 +916,7 @@ func TestTMSidebarBidirectionalSyncAndFocus(t *testing.T) {
 		emitted = append(emitted, clientID+":"+targetDir)
 		return nil
 	}
-	app.tmFocusRightFn = func(tmuxSocket string) error {
+	app.tmFocusRightFn = func(tmuxSocket, tmuxPane string) error {
 		if tmuxSocket == "lazyzfs-tm-test" {
 			focusedRight++
 		}
@@ -1113,5 +1121,94 @@ func TestTMSidebarQuitVsQuitCD(t *testing.T) {
 	}
 	if string(data) != snap1Proj {
 		t.Fatalf("cwdFile = %q, want %q", string(data), snap1Proj)
+	}
+}
+
+func TestTMSidebarCrossDatasetNonZFSAndChildYazi(t *testing.T) {
+	tmp := t.TempDir()
+	ds1 := filepath.Join(tmp, "ds1")
+	ds2 := filepath.Join(tmp, "ds2")
+	ds2Sub := filepath.Join(ds2, "media")
+	nonZFS := filepath.Join(tmp, "nonzfs")
+	ds2SnapSub := filepath.Join(ds2, ".zfs", "snapshot", "ds2_snap1", "media")
+	for _, d := range []string{ds1, ds2Sub, nonZFS, ds2SnapSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	eng := newStubEngine()
+	eng.resolveFn = func(p string) (core.TargetContext, error) {
+		clean := filepath.Clean(p)
+		switch {
+		case clean == ds1 || strings.HasPrefix(clean, ds1+string(os.PathSeparator)):
+			return core.TargetContext{Dataset: "tank/ds1", Mountpoint: ds1, RelPath: "", LivePath: ds1, IsDir: true}, nil
+		case clean == ds2 || strings.HasPrefix(clean, ds2+string(os.PathSeparator)):
+			rel := ""
+			if clean == ds2Sub {
+				rel = "/media"
+			}
+			return core.TargetContext{Dataset: "tank/ds2", Mountpoint: ds2, RelPath: rel, LivePath: filepath.Join(ds2, strings.TrimPrefix(rel, "/")), IsDir: true}, nil
+		default:
+			return core.TargetContext{}, os.ErrNotExist
+		}
+	}
+	eng.listSnapsFn = func(tc core.TargetContext) ([]core.SnapRef, error) {
+		if tc.Dataset == "tank/ds2" {
+			return []core.SnapRef{
+				{Snapshot: backend.Snapshot{Dataset: "tank/ds2", Name: "ds2_snap1"}, Index: 0, Label: "HEAD", SnapPath: ds2SnapSub},
+			}, nil
+		}
+		return eng.snaps, nil
+	}
+
+	app := NewApp(eng, config.DefaultConfig(), core.TargetContext{
+		Dataset: "tank/ds1", Mountpoint: ds1, RelPath: "", LivePath: ds1, IsDir: true,
+	})
+	app.debounceDelay = 0
+	app.changedOnly = false
+	app.SetTMSidebarWithPane("1001", "", "%9")
+
+	var emittedClient, emittedDir string
+	app.tmEmitFn = func(ctx context.Context, clientID, targetDir string) error {
+		emittedClient = clientID
+		emittedDir = targetDir
+		return nil
+	}
+	runCmd(app, app.loadSnapshotsCmd())
+
+	// 1. Jumping via zoxide to another ZFS dataset switches dataset and reloads snapshots.
+	_, cmd := app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventCD, SenderID: "1001", URL: ds2Sub}})
+	runCmd(app, cmd)
+	if app.tc.Dataset != "tank/ds2" || app.tc.RelPath != "/media" {
+		t.Fatalf("expected cross-dataset sync to tank/ds2 (/media), got %s (%s)", app.tc.Dataset, app.tc.RelPath)
+	}
+	if len(app.snapshots) != 1 || app.snapshots[0].Snapshot.Name != "ds2_snap1" {
+		t.Fatalf("expected tank/ds2 snapshots loaded, got %+v", app.snapshots)
+	}
+
+	// 2. Child Yazi inside subshell emits CD with new SenderID -> activeYaziID switches to child.
+	_, cmd = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventCD, SenderID: "2002", URL: ds2Sub}})
+	runCmd(app, cmd)
+	runCmd(app, sendKey(app, "j"))
+	if emittedClient != "2002" || emittedDir != ds2SnapSub {
+		t.Fatalf("expected emit to child yazi 2002 -> %s, got %s -> %s", ds2SnapSub, emittedClient, emittedDir)
+	}
+
+	// 3. Navigating to a non-ZFS directory enters non-ZFS state gracefully and renders hint.
+	_, _ = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventPaneCWD, URL: nonZFS}})
+	if !app.tmNonZFS || app.tmSelectedDir() != nonZFS {
+		t.Fatalf("expected non-ZFS state for %s", nonZFS)
+	}
+	view := app.View()
+	if !strings.Contains(view, "NON-ZFS") {
+		t.Fatalf("expected NON-ZFS header indicator, got:\n%s", view)
+	}
+
+	// 4. Returning to a ZFS dataset resumes syncing automatically.
+	_, cmd = app.Update(tmYaziEventMsg{ev: tm.YaziEvent{Kind: tm.YaziEventCD, SenderID: "1001", URL: ds1}})
+	runCmd(app, cmd)
+	if app.tmNonZFS || app.tc.Dataset != "tank/ds1" {
+		t.Fatalf("expected recovery to tank/ds1, got nonZFS=%v dataset=%s", app.tmNonZFS, app.tc.Dataset)
 	}
 }

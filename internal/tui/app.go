@@ -89,6 +89,7 @@ type RunOptions struct {
 	TMSidebar    bool
 	TMYaziID     string
 	TMTmuxSocket string
+	TMTmuxPane   string
 }
 
 type diffCacheKey struct {
@@ -218,15 +219,20 @@ type App struct {
 	// Time Machine embedded-Yazi sidebar state.
 	tmSidebar           bool
 	tmYaziID            string
+	tmActiveYaziID      string // tracks active Yazi client ID (primary or child Yazi inside right pane)
 	tmTmuxSocket        string
-	tmCursor            int // 0 = LIVE, 1..N = visibleSnapshots()[idx-1]
+	tmTmuxPane          string
+	tmNonZFS            bool   // true when Yazi navigated outside any ZFS dataset
+	tmNonZFSDir         string // last non-ZFS directory observed from Yazi/shell
+	tmCursor            int    // 0 = LIVE, 1..N = visibleSnapshots()[idx-1]
 	tmLastEmittedPath   string
 	tmHoveredName       string // basename of currently hovered file/dir in Yazi for file-level reveal across snapshots
 	tmFallbackDir       string // dir emitted via fallback cd when target file/dir was missing in snapshot
 	tmFallbackAutoHover string // first auto-hovered basename in tmFallbackDir (ignored to preserve tmHoveredName)
 	tmEmitFn            func(ctx context.Context, clientID, targetDir string) error
 	tmRevealFn          func(ctx context.Context, clientID, targetPath string) error
-	tmFocusRightFn      func(tmuxSocket string) error
+	tmQuitFn            func(ctx context.Context, clientID string) error
+	tmFocusRightFn      func(tmuxSocket, tmuxPane string) error
 	tmEventCh           chan tm.YaziEvent
 	tmWatchCancel       context.CancelFunc
 	tmEmitCancel        context.CancelFunc
@@ -285,6 +291,7 @@ func NewApp(engine core.Engine, cfg *config.Config, tc core.TargetContext) *App 
 		historyCompareLiv: true,
 		tmEmitFn:          tm.EmitYaziCD,
 		tmRevealFn:        tm.EmitYaziReveal,
+		tmQuitFn:          tm.EmitYaziQuit,
 		tmFocusRightFn:    tm.FocusRightPane,
 	}
 }
@@ -296,9 +303,17 @@ func (a *App) SetCWDFile(path string) {
 
 // SetTMSidebar enables Time Machine sidebar mode synced with an external Yazi instance.
 func (a *App) SetTMSidebar(yaziID, tmuxSocket string) {
+	a.SetTMSidebarWithPane(yaziID, tmuxSocket, "")
+}
+
+// SetTMSidebarWithPane enables Time Machine sidebar mode synced with an external Yazi instance
+// and tracks the right-hand tmux pane for child Yazi and subshell cwd synchronization.
+func (a *App) SetTMSidebarWithPane(yaziID, tmuxSocket, tmuxPane string) {
 	a.tmSidebar = true
 	a.tmYaziID = yaziID
+	a.tmActiveYaziID = yaziID
 	a.tmTmuxSocket = tmuxSocket
+	a.tmTmuxPane = tmuxPane
 	a.view = viewWorkspace
 	a.focus = paneSnapshots
 	a.tmCursor = 0
@@ -328,7 +343,7 @@ func RunWithConfig(engine core.Engine, cfg *config.Config, tc core.TargetContext
 	app := NewApp(engine, cfg, tc)
 	app.SetCWDFile(runOpts.CWDFile)
 	if runOpts.TMSidebar {
-		app.SetTMSidebar(runOpts.TMYaziID, runOpts.TMTmuxSocket)
+		app.SetTMSidebarWithPane(runOpts.TMYaziID, runOpts.TMTmuxSocket, runOpts.TMTmuxPane)
 	}
 	opts := []tea.ProgramOption{tea.WithAltScreen()}
 	if cfg.UI.Mouse {
@@ -839,12 +854,17 @@ func (a *App) dispatchAction(act config.ActionID) (tea.Model, tea.Cmd) {
 	case config.ActionQuit:
 		if !a.tmSidebar {
 			a.writeCWDFile()
+		} else {
+			a.quitTMYaziIfOuterTmux()
 		}
 		a.cancelAll()
 		return a, tea.Quit
 
 	case config.ActionQuitCD:
 		a.writeCWDFile()
+		if a.tmSidebar {
+			a.quitTMYaziIfOuterTmux()
+		}
 		a.cancelAll()
 		return a, tea.Quit
 

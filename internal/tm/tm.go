@@ -32,12 +32,14 @@ type Options struct {
 	NoElevate      bool
 }
 
-// Run launches an isolated, status-bar-free, prefix-free tmux session containing:
+// Run launches Time Machine mode with:
 //   - Left pane:  `lazyzfs --tm-sidebar` (snapshot timeline)
 //   - Right pane: native `yazi --client-id <id>` (full-featured file explorer & preview)
 //
-// Both panes stay synchronized via Yazi DDS (`ya emit-to` / `ya sub cd`), and exiting
-// either pane tears down the ephemeral tmux server cleanly.
+// When already running inside a local tmux session ($TMUX is set), Run splits the current
+// tmux window natively with zero nested tmux overhead (preserving outer passthrough, keys,
+// and instant startup for zoxide/nvim/shell). Otherwise it creates an ephemeral isolated
+// tmux session and tears it down cleanly on exit.
 func Run(opts Options) error {
 	tmuxBin, err := exec.LookPath("tmux")
 	if err != nil {
@@ -61,7 +63,6 @@ func Run(opts Options) error {
 	}
 
 	sidebarPct := normalizeSidebarPercent(opts.SidebarPercent)
-	rightPct := 100 - sidebarPct
 
 	initialDir := opts.InitialDir
 	if initialDir == "" {
@@ -82,6 +83,58 @@ func Run(opts Options) error {
 	pid := os.Getpid()
 	salt := time.Now().UnixNano() % 100000
 	clientID := strconv.FormatUint(uint64(pid)*100000+uint64(salt)+1, 10)
+
+	// Prefer native same-level tmux split when $TMUX is present to avoid nested tmux overhead.
+	if os.Getenv("TMUX") != "" {
+		return runInOuterTmux(opts, tmuxBin, yaziBin, selfBin, clientID, initialDir, yaziTarget, sidebarPct)
+	}
+	return runInEphemeralTmux(opts, tmuxBin, yaziBin, selfBin, clientID, initialDir, yaziTarget, sidebarPct, pid, salt)
+}
+
+func runInOuterTmux(opts Options, tmuxBin, yaziBin, selfBin, clientID, initialDir, yaziTarget string, sidebarPct int) error {
+	currentPane := strings.TrimSpace(os.Getenv("TMUX_PANE"))
+	if currentPane == "" {
+		out, err := exec.Command(tmuxBin, "display-message", "-p", "#{pane_id}").Output()
+		if err != nil {
+			return fmt.Errorf("detect current tmux pane: %w", err)
+		}
+		currentPane = strings.TrimSpace(string(out))
+	}
+
+	sidebarArgs := BuildSidebarArgs(opts, selfBin, clientID, "", currentPane)
+	splitArgs := append([]string{
+		"split-window", "-hb", "-d",
+		"-t", currentPane,
+		"-l", fmt.Sprintf("%d%%", sidebarPct),
+		"-c", initialDir,
+		"-P", "-F", "#{pane_id}",
+		"--",
+	}, sidebarArgs...)
+
+	splitOut, err := exec.Command(tmuxBin, splitArgs...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("split sidebar pane in current tmux: %w (%s)", err, strings.TrimSpace(string(splitOut)))
+	}
+	sidebarPane := strings.TrimSpace(string(splitOut))
+
+	defer func() {
+		if sidebarPane != "" {
+			_ = exec.Command(tmuxBin, "kill-pane", "-t", sidebarPane).Run()
+		}
+	}()
+
+	// Run native Yazi directly in the current pane with full terminal & outer tmux fidelity.
+	yaziArgs := BuildYaziArgs(yaziBin, clientID, "", yaziTarget)
+	yaziCmd := exec.Command(yaziArgs[0], yaziArgs[1:]...)
+	yaziCmd.Dir = initialDir
+	yaziCmd.Stdin = os.Stdin
+	yaziCmd.Stdout = os.Stdout
+	yaziCmd.Stderr = os.Stderr
+	return yaziCmd.Run()
+}
+
+func runInEphemeralTmux(opts Options, tmuxBin, yaziBin, selfBin, clientID, initialDir, yaziTarget string, sidebarPct, pid int, salt int64) error {
+	rightPct := 100 - sidebarPct
 	socketName := fmt.Sprintf("lazyzfs-tm-%d-%d", pid, salt)
 
 	tmpDir, err := os.MkdirTemp("", "lazyzfs-tm-*")
@@ -96,13 +149,10 @@ func Run(opts Options) error {
 		return fmt.Errorf("write ephemeral tmux.conf: %w", err)
 	}
 
-	sidebarArgs := BuildSidebarArgs(opts, selfBin, clientID, socketName)
+	sidebarArgs := BuildSidebarArgs(opts, selfBin, clientID, socketName, "tm:0.1")
 	// Do not pass --cwd-file to Yazi directly so pressing 'q' leaves the parent shell's cwd unchanged.
 	// Pressing 'Q' from either pane forwards to the sidebar, which writes CWDFile and exits.
 	yaziArgs := BuildYaziArgs(yaziBin, clientID, "", yaziTarget)
-
-	sidebarCmd := ShellJoin(sidebarArgs)
-	yaziCmd := ShellJoin(yaziArgs)
 
 	cleanEnv := StripEnvKey(os.Environ(), "TMUX")
 
@@ -113,31 +163,33 @@ func Run(opts Options) error {
 		_ = killCmd.Run()
 	}()
 
-	// 1. Start detached session with left timeline sidebar.
-	newSess := exec.Command(
-		tmuxBin, "-L", socketName, "-f", confPath,
-		"new-session", "-d", "-s", "tm", "-c", initialDir, sidebarCmd,
-	)
+	// 1. Start detached session with left timeline sidebar (pass argv directly to skip $SHELL -c).
+	newSessArgs := append([]string{
+		"-L", socketName, "-f", confPath,
+		"new-session", "-d", "-s", "tm", "-c", initialDir, "--",
+	}, sidebarArgs...)
+	newSess := exec.Command(tmuxBin, newSessArgs...)
 	newSess.Env = cleanEnv
 	if out, err := newSess.CombinedOutput(); err != nil {
 		return fmt.Errorf("start ephemeral tmux session: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	// 2. Split right pane with native Yazi.
-	split := exec.Command(
-		tmuxBin, "-L", socketName,
+	// 2. Split right pane with native Yazi (pass argv directly to skip $SHELL -c).
+	splitArgs := append([]string{
+		"-L", socketName,
 		"split-window", "-h", "-t", "tm:0", "-p", strconv.Itoa(rightPct),
-		"-c", initialDir, yaziCmd,
-	)
+		"-c", initialDir, "--",
+	}, yaziArgs...)
+	split := exec.Command(tmuxBin, splitArgs...)
 	split.Env = cleanEnv
 	if out, err := split.CombinedOutput(); err != nil {
 		return fmt.Errorf("split yazi pane: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	// 3. Focus left timeline pane initially so user can immediately travel with j/k.
-	focusLeft := exec.Command(tmuxBin, "-L", socketName, "select-pane", "-t", "tm:0.0")
-	focusLeft.Env = cleanEnv
-	_ = focusLeft.Run()
+	// 3. Focus right Yazi pane initially (Yazi-centric workflow; [/] still step snapshots).
+	focusRight := exec.Command(tmuxBin, "-L", socketName, "select-pane", "-t", "tm:0.1")
+	focusRight.Env = cleanEnv
+	_ = focusRight.Run()
 
 	// 4. Attach interactively; blocks until either pane exits (pane-exited hook kills server).
 	attach := exec.Command(tmuxBin, "-L", socketName, "attach-session", "-t", "tm")
@@ -175,13 +227,14 @@ func BuildTmuxConf() string {
 
 // BuildTmuxConfWithNested returns an isolated tmux configuration that never intercepts outer tmux
 // prefixes or Alt+h/j/k/l navigation keys, hides the status bar, eliminates Esc delay,
-// disables terminal/window title mutations, and only enables allow-passthrough when not nested
-// inside an outer tmux/screen (preventing raw Kitty APC probe sequences from leaking into outer tmux).
-func BuildTmuxConfWithNested(nested bool) string {
+// disables terminal/window title mutations, enables allow-passthrough and extended-keys so Yazi
+// (and zoxide/fzf/nvim spawned via ui.hide) never stall on terminal capability queries, and only
+// intercepts [ / ] / Q when focus is on the sidebar or Yazi itself (passing them through inside
+// nvim, fzf, zoxide, or subshells).
+func BuildTmuxConfWithNested(_ bool) string {
 	passthroughLine := `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough on'`
-	if nested {
-		passthroughLine = `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough off'`
-	}
+	extendedKeysLine := `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 302 ]' 'set -s extended-keys on; set -g extended-keys-format csi-u'`
+	yaziOrSidebarCond := `#{||:#{==:#{pane_index},0},#{==:#{pane_current_command},yazi}}`
 	return strings.Join([]string{
 		"# Ephemeral lazyzfs Time Machine layout configuration",
 		"set -g prefix None",
@@ -195,18 +248,20 @@ func BuildTmuxConfWithNested(nested bool) string {
 		"set -g focus-events on",
 		`set -g default-terminal "tmux-256color"`,
 		`set -ga terminal-overrides ",*:Tc"`,
+		`set -ga update-environment "TERM"`,
+		`set -ga update-environment "TERM_PROGRAM"`,
 		`set -g pane-border-style "fg=colour238"`,
 		`set -g pane-active-border-style "fg=colour39"`,
 		// F6 switches focus between left Timeline and right Yazi without colliding with Alt+hjkl or outer prefix.
 		"bind-key -n F6 select-pane -t :.+",
-		// [ / ] step to older / newer snapshot from either pane (even while browsing inside Yazi).
-		"bind-key -n [ send-keys -t tm:0.0 j",
-		"bind-key -n ] send-keys -t tm:0.0 k",
-		// Q quits Time Machine from either pane and writes the active directory to CWDFile (shell cds on exit).
-		"bind-key -n Q send-keys -t tm:0.0 Q",
-		// Only enable passthrough when NOT nested inside an outer tmux/screen so Yazi's Kitty APC probes
-		// never leak as raw text/title garbage into an outer tmux session.
+		// [ / ] step to older / newer snapshot only when focus is on sidebar or Yazi (never hijack nvim/fzf/shell).
+		fmt.Sprintf("bind-key -n [ if-shell -F '%s' 'send-keys -t tm:0.0 j' 'send-keys ['", yaziOrSidebarCond),
+		fmt.Sprintf("bind-key -n ] if-shell -F '%s' 'send-keys -t tm:0.0 k' 'send-keys ]'", yaziOrSidebarCond),
+		// Q quits Time Machine and writes CWDFile only when focus is on sidebar or Yazi.
+		fmt.Sprintf("bind-key -n Q if-shell -F '%s' 'send-keys -t tm:0.0 Q' 'send-keys Q'", yaziOrSidebarCond),
+		// Keep passthrough & extended-keys enabled so Yazi/fzf/nvim don't stall waiting for terminal query timeouts.
 		passthroughLine,
+		extendedKeysLine,
 		// Exiting either pane cleanly closes the entire Time Machine session.
 		`set-hook -g pane-exited "kill-server"`,
 		"",
@@ -216,13 +271,18 @@ func BuildTmuxConfWithNested(nested bool) string {
 // BuildSidebarArgs builds the argv for the left-hand lazyzfs timeline sidebar process.
 // It always passes --no-elevate so the sidebar runs under the same UID as Yazi and can
 // communicate over Yazi's DDS socket (while zfs diff/snapshot still use zfs_sudo="auto").
-func BuildSidebarArgs(opts Options, selfBin, clientID, tmuxSocket string) []string {
+func BuildSidebarArgs(opts Options, selfBin, clientID, tmuxSocket, tmuxPane string) []string {
 	args := []string{
 		selfBin,
 		"--no-elevate",
 		"--tm-sidebar",
 		"--tm-yazi-id", clientID,
-		"--tm-tmux-socket", tmuxSocket,
+	}
+	if tmuxSocket != "" {
+		args = append(args, "--tm-tmux-socket", tmuxSocket)
+	}
+	if tmuxPane != "" {
+		args = append(args, "--tm-tmux-pane", tmuxPane)
 	}
 	if opts.ConfigPath != "" {
 		args = append(args, "--config", opts.ConfigPath)
@@ -270,28 +330,157 @@ func EmitYaziReveal(ctx context.Context, clientID, targetPath string) error {
 	return cmd.Run()
 }
 
-// FocusRightPane moves focus inside the ephemeral tmux session to the right-hand Yazi pane.
-func FocusRightPane(tmuxSocket string) error {
-	if tmuxSocket == "" {
+// EmitYaziQuit sends a DDS `quit` command to the target Yazi instance.
+func EmitYaziQuit(ctx context.Context, clientID string) error {
+	if clientID == "" {
 		return nil
 	}
-	cmd := exec.Command("tmux", "-L", tmuxSocket, "select-pane", "-R")
-	cmd.Env = StripEnvKey(os.Environ(), "TMUX")
+	cmd := exec.CommandContext(ctx, "ya", "emit-to", clientID, "quit")
 	return cmd.Run()
 }
 
-// YaziEventKind identifies a subscribed Yazi DDS event type.
+// FocusRightPane moves focus to the right-hand Yazi pane in either an ephemeral or outer tmux session.
+func FocusRightPane(tmuxSocket, tmuxPane string) error {
+	var args []string
+	if tmuxSocket != "" {
+		args = append(args, "-L", tmuxSocket)
+	}
+	if tmuxPane != "" {
+		args = append(args, "select-pane", "-t", tmuxPane)
+	} else {
+		args = append(args, "select-pane", "-R")
+	}
+	cmd := exec.Command("tmux", args...)
+	if tmuxSocket != "" {
+		cmd.Env = StripEnvKey(os.Environ(), "TMUX")
+	}
+	return cmd.Run()
+}
+
+// PaneInfo holds lightweight metadata about the right-hand tmux pane.
+type PaneInfo struct {
+	PID            int
+	CurrentCommand string
+	CurrentPath    string
+}
+
+// QueryTmuxPane queries the right-hand tmux pane's PID, foreground command, and current path.
+func QueryTmuxPane(ctx context.Context, tmuxSocket, tmuxPane string) (PaneInfo, error) {
+	if tmuxPane == "" && tmuxSocket == "" {
+		return PaneInfo{}, fmt.Errorf("no tmux pane target")
+	}
+	target := tmuxPane
+	if target == "" {
+		target = "tm:0.1"
+	}
+	var args []string
+	if tmuxSocket != "" {
+		args = append(args, "-L", tmuxSocket)
+	}
+	args = append(args, "display-message", "-p", "-t", target, "#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}")
+	cmd := exec.CommandContext(ctx, "tmux", args...)
+	if tmuxSocket != "" {
+		cmd.Env = StripEnvKey(os.Environ(), "TMUX")
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return PaneInfo{}, err
+	}
+	parts := strings.SplitN(strings.TrimRight(string(out), "\r\n"), "\t", 3)
+	if len(parts) < 3 {
+		return PaneInfo{}, fmt.Errorf("unexpected tmux display-message output: %q", string(out))
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
+	return PaneInfo{
+		PID:            pid,
+		CurrentCommand: strings.TrimSpace(parts[1]),
+		CurrentPath:    strings.TrimSpace(parts[2]),
+	}, nil
+}
+
+// CountPaneYaziProcesses counts how many `yazi` processes exist in the process tree rooted at
+// rootPID by reading Linux /proc directly (zero subprocess overhead).
+func CountPaneYaziProcesses(rootPID int) int {
+	if rootPID <= 0 {
+		return 0
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	children := make(map[int][]int)
+	comm := make(map[int]string)
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("/proc", e.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		pComm, ppid, ok := parseProcStat(string(data))
+		if !ok {
+			continue
+		}
+		comm[pid] = pComm
+		children[ppid] = append(children[ppid], pid)
+	}
+
+	count := 0
+	queue := []int{rootPID}
+	visited := make(map[int]bool)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		if comm[cur] == "yazi" {
+			count++
+		}
+		queue = append(queue, children[cur]...)
+	}
+	return count
+}
+
+func parseProcStat(stat string) (comm string, ppid int, ok bool) {
+	l := strings.IndexByte(stat, '(')
+	r := strings.LastIndexByte(stat, ')')
+	if l < 0 || r <= l || r+2 >= len(stat) {
+		return "", 0, false
+	}
+	comm = stat[l+1 : r]
+	fields := strings.Fields(stat[r+2:])
+	if len(fields) < 2 {
+		return "", 0, false
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return "", 0, false
+	}
+	return comm, ppid, true
+}
+
+// YaziEventKind identifies a subscribed Yazi DDS or pane tracking event type.
 type YaziEventKind string
 
 const (
-	YaziEventCD    YaziEventKind = "cd"
-	YaziEventHover YaziEventKind = "hover"
+	YaziEventCD      YaziEventKind = "cd"
+	YaziEventHover   YaziEventKind = "hover"
+	YaziEventPaneCWD YaziEventKind = "pane_cwd"
 )
 
-// YaziEvent represents a parsed DDS event from `ya sub cd,hover`.
+// YaziEvent represents a parsed DDS event from `ya sub cd,hover` or a tmux pane cwd update.
 type YaziEvent struct {
-	Kind YaziEventKind
-	URL  string
+	Kind     YaziEventKind
+	SenderID string
+	URL      string
 }
 
 type yaURLPayload struct {
@@ -303,8 +492,8 @@ type yaURLPayload struct {
 //	cd,<timestamp>,<sender_id>,{"tab":1,"url":"/path/to/dir"}
 //	hover,<timestamp>,<sender_id>,{"tab":1,"url":"/path/to/dir/file.txt"}
 //
-// Events with null/empty URLs (e.g. transient hover=null during directory switches),
-// mismatched sender_id, or unrecognized kinds return (YaziEvent{}, false).
+// When wantClientID is non-empty, events from other sender IDs are ignored.
+// Events with null/empty URLs or unrecognized kinds return (YaziEvent{}, false).
 func ParseYaSubEventLine(line, wantClientID string) (YaziEvent, bool) {
 	line = strings.TrimSpace(line)
 	if line == "" {
@@ -329,7 +518,7 @@ func ParseYaSubEventLine(line, wantClientID string) (YaziEvent, bool) {
 	if payload.URL == "" {
 		return YaziEvent{}, false
 	}
-	return YaziEvent{Kind: kind, URL: payload.URL}, true
+	return YaziEvent{Kind: kind, SenderID: senderID, URL: payload.URL}, true
 }
 
 // ParseYaSubCDLine parses one stdout line from `ya sub cd`.
@@ -342,16 +531,28 @@ func ParseYaSubCDLine(line, wantClientID string) (string, bool) {
 }
 
 // WatchYaziEvents subscribes to `ya sub cd,hover` and invokes onEvent whenever the target Yazi
-// instance changes directory or hovers a file. If `ya sub` exits before ctx is canceled (for
-// example because Yazi hasn't created its DDS socket yet on startup), it retries with a short
-// backoff until ctx is canceled.
+// instance changes directory or hovers a file.
 func WatchYaziEvents(ctx context.Context, clientID string, onEvent func(YaziEvent)) {
-	if clientID == "" || onEvent == nil {
+	WatchYaziEventsWithPane(ctx, clientID, "", "", onEvent)
+}
+
+// WatchYaziEventsWithPane subscribes to `ya sub cd,hover` for the primary Yazi clientID AND
+// seamlessly accepts events from child `yazi` instances spawned inside the right-hand tmux pane
+// (e.g., Yazi -> `!` shell -> nested `yazi`), while ignoring unrelated Yazi instances in other
+// terminals. When the right pane is running a shell (not Yazi), it also polls the pane's current
+// working directory so `cd` inside a subshell keeps the snapshot timeline synced.
+func WatchYaziEventsWithPane(ctx context.Context, primaryClientID, tmuxSocket, tmuxPane string, onEvent func(YaziEvent)) {
+	if primaryClientID == "" || onEvent == nil {
 		return
 	}
 	yaBin, err := exec.LookPath("ya")
 	if err != nil {
 		return
+	}
+
+	// Optional lightweight poller for subshell cwd changes (only emits when pane is not in yazi).
+	if tmuxPane != "" || tmuxSocket != "" {
+		go watchPaneShellCWD(ctx, tmuxSocket, tmuxPane, onEvent)
 	}
 
 	for {
@@ -368,13 +569,39 @@ func WatchYaziEvents(ctx context.Context, clientID string, onEvent func(YaziEven
 			return
 		}
 
+		// Subscribe without static clientID filter when we have tmuxPane so we can dynamically
+		// detect child yazi instances running inside the right pane's process tree.
+		filterID := primaryClientID
+		if tmuxPane != "" || tmuxSocket != "" {
+			filterID = ""
+		}
+
+		var acceptedChildID string
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 		for scanner.Scan() {
 			if ctx.Err() != nil {
 				break
 			}
-			if ev, ok := ParseYaSubEventLine(scanner.Text(), clientID); ok {
+			ev, ok := ParseYaSubEventLine(scanner.Text(), filterID)
+			if !ok {
+				continue
+			}
+			if ev.SenderID == primaryClientID {
+				acceptedChildID = ""
+				onEvent(ev)
+				continue
+			}
+			// Different sender: only accept if the right pane currently hosts a child yazi process.
+			if ev.SenderID == acceptedChildID {
+				onEvent(ev)
+				continue
+			}
+			qCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+			info, qErr := QueryTmuxPane(qCtx, tmuxSocket, tmuxPane)
+			cancel()
+			if qErr == nil && CountPaneYaziProcesses(info.PID) >= 2 {
+				acceptedChildID = ev.SenderID
 				onEvent(ev)
 			}
 		}
@@ -387,6 +614,36 @@ func WatchYaziEvents(ctx context.Context, clientID string, onEvent func(YaziEven
 		case <-ctx.Done():
 			return
 		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func watchPaneShellCWD(ctx context.Context, tmuxSocket, tmuxPane string, onEvent func(YaziEvent)) {
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+
+	var lastShellPath string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			qCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			info, err := QueryTmuxPane(qCtx, tmuxSocket, tmuxPane)
+			cancel()
+			if err != nil || info.CurrentPath == "" {
+				continue
+			}
+			// Only emit pane_cwd when the user is in a subshell/non-yazi command (no child yazi).
+			if info.CurrentCommand == "yazi" || CountPaneYaziProcesses(info.PID) >= 2 {
+				lastShellPath = ""
+				continue
+			}
+			clean := filepath.Clean(info.CurrentPath)
+			if clean != lastShellPath {
+				lastShellPath = clean
+				onEvent(YaziEvent{Kind: YaziEventPaneCWD, URL: clean})
+			}
 		}
 	}
 }

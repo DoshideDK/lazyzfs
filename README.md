@@ -77,9 +77,8 @@ lazyzfs tm [path]          # 默认左侧 28% 时间轴 + 右侧 72% 原生 Yazi
 lazyzfs tm --width 24 .    # 自定义左侧时间轴宽度百分比（18-50）
 ```
 
-- **双向实时联动（精准到文件）**：通过 `ya sub cd,hover` 持续追踪右侧 Yazi 当前目录与光标停留的文件/子目录；切换快照时优先通过 `ya emit-to reveal` 精准保持光标在同一文件上（若该快照中文件不存在则安全降级至最近存在目录，切回有该文件的快照时自动恢复定位）；右侧 Yazi 钻进子目录时，左侧自动切换为该子目录的快照时间轴。
-- **任意窗格 `[` / `]` 快速穿越**：无论焦点在左侧时间轴还是右侧 Yazi，直接按 `[`（更旧快照）/ `]`（更新快照 / LIVE）即可原地穿越，无需切焦点。
-- **嵌套 tmux 零冲突**：内部使用独立 socket + `prefix None` + `status off` + `escape-time 0`，完全不拦截外层总控 `tmux` 的 prefix 和 `Alt+h/j/k/l`；使用 `F6`（或左侧按 `Tab`/`Enter`、鼠标点击）切换左右焦点，按 `q` 退出不改 shell 目录，任意窗格按 `Q` 退出并 `cd` 到当前目录。
+- **以 Yazi 为核心的全路径同步**：通过 `ya sub cd,hover` 持续追踪右侧 Yazi 当前目录与光标停留的文件/子目录；支持 `zoxide` (`z`) / `fzf` / 书签等**跨 ZFS Dataset 实时切换**、非 ZFS 目录优雅降级与自动恢复、以及 Yazi 内打开 shell（`!`）后 `cd` 或再启动子 `yazi` 的自动识别；切换快照时优先通过 `ya emit-to reveal` 精准保持光标在同一文件上。
+- **零嵌套原生 tmux 与极速响应**：当已在本地 `tmux`（`$TMUX` 非空）中运行时，直接在当前窗口左侧原生 `split-window`，右侧当前 pane 跑满血原生 `yazi`（零双层嵌套开销，按 `z` / `Enter` 打开文件与单独运行 `yazi` 完全一致）；在无 `$TMUX` 环境时自动使用独立匿名 `tmux`（保持 `allow-passthrough on` 与 `extended-keys on`，且 `[` / `]` / `Q` 仅在侧边栏或 Yazi 前台时生效，绝不拦截 `nvim` / `fzf` / `shell` 输入）。
 
 ### 4. Yazi 快照恢复插件（`r` 键复用）
 

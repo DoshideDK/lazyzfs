@@ -234,7 +234,7 @@ func TestMouseTMSidebar(t *testing.T) {
 		emitted = append(emitted, targetDir)
 		return nil
 	}
-	app.tmFocusRightFn = func(tmuxSocket string) error {
+	app.tmFocusRightFn = func(tmuxSocket, tmuxPane string) error {
 		focusedRight++
 		return nil
 	}

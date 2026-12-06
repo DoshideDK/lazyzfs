@@ -15,12 +15,23 @@ import (
 	"github.com/DoshideDK/lazyzfs/internal/tm"
 )
 
+func (a *App) activeTMYaziID() string {
+	if a.tmActiveYaziID != "" {
+		return a.tmActiveYaziID
+	}
+	return a.tmYaziID
+}
+
 func (a *App) clampTMCursor() {
 	total := 1 + len(a.visibleSnapshots())
 	a.tmCursor = clampInt(a.tmCursor, 0, maxInt(total-1, 0))
 }
 
 func (a *App) tmDesiredAndFloorDir() (desired, floor string) {
+	if a.tmNonZFS {
+		clean := filepath.Clean(a.tmNonZFSDir)
+		return clean, clean
+	}
 	if a.tmCursor == 0 {
 		return filepath.Clean(a.tc.LivePath), filepath.Clean(a.tc.Mountpoint)
 	}
@@ -32,6 +43,9 @@ func (a *App) tmDesiredAndFloorDir() (desired, floor string) {
 }
 
 func (a *App) tmSelectedDir() string {
+	if a.tmNonZFS {
+		return a.tmNonZFSDir
+	}
 	desired, floor := a.tmDesiredAndFloorDir()
 	return nearestExistingDir(desired, floor)
 }
@@ -42,6 +56,9 @@ func (a *App) tmSelectedDir() string {
 // on the nearest existing directory and sets isFallback=true so auto-hover doesn't clobber
 // tmHoveredName.
 func (a *App) tmSelectedTarget() (targetDir, revealPath string, isFallback bool) {
+	if a.tmNonZFS {
+		return "", "", false
+	}
 	desired, floor := a.tmDesiredAndFloorDir()
 	targetDir = nearestExistingDir(desired, floor)
 	if targetDir == "" {
@@ -116,7 +133,7 @@ func (a *App) onTMChangedSnapsLoaded(prevSnapName string) tea.Cmd {
 }
 
 func (a *App) scheduleTMEmit() tea.Cmd {
-	if a.tmYaziID == "" {
+	if a.activeTMYaziID() == "" || a.tmNonZFS {
 		return nil
 	}
 	if a.debounceDelay <= 0 {
@@ -134,7 +151,8 @@ func (a *App) scheduleTMEmit() tea.Cmd {
 }
 
 func (a *App) emitSelectedTMDirCmd() tea.Cmd {
-	if a.tmYaziID == "" || (a.tmEmitFn == nil && a.tmRevealFn == nil) {
+	clientID := a.activeTMYaziID()
+	if clientID == "" || a.tmNonZFS || (a.tmEmitFn == nil && a.tmRevealFn == nil) {
 		return nil
 	}
 	targetDir, revealPath, isFallback := a.tmSelectedTarget()
@@ -157,7 +175,6 @@ func (a *App) emitSelectedTMDirCmd() tea.Cmd {
 		a.tmFallbackAutoHover = ""
 	}
 
-	clientID := a.tmYaziID
 	emitFn := a.tmEmitFn
 	revealFn := a.tmRevealFn
 
@@ -181,14 +198,31 @@ func (a *App) emitSelectedTMDirCmd() tea.Cmd {
 }
 
 func (a *App) focusRightYaziCmd() tea.Cmd {
-	if a.tmTmuxSocket == "" || a.tmFocusRightFn == nil {
+	if (a.tmTmuxSocket == "" && a.tmTmuxPane == "") || a.tmFocusRightFn == nil {
 		return nil
 	}
 	sock := a.tmTmuxSocket
+	pane := a.tmTmuxPane
 	focusFn := a.tmFocusRightFn
 	return func() tea.Msg {
-		_ = focusFn(sock)
+		_ = focusFn(sock, pane)
 		return nil
+	}
+}
+
+// quitTMYaziIfOuterTmux gracefully exits the paired Yazi instance when the sidebar is running
+// in a native outer-tmux split (where there is no ephemeral tmux kill-server hook).
+func (a *App) quitTMYaziIfOuterTmux() {
+	if a.tmTmuxSocket != "" || a.tmTmuxPane == "" || a.tmQuitFn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if activeID := a.activeTMYaziID(); activeID != "" {
+		_ = a.tmQuitFn(ctx, activeID)
+		if a.tmYaziID != "" && a.tmYaziID != activeID {
+			_ = a.tmQuitFn(ctx, a.tmYaziID)
+		}
 	}
 }
 
@@ -204,10 +238,12 @@ func (a *App) startTMWatcherCmd() tea.Cmd {
 	ch := make(chan tm.YaziEvent, 32)
 	a.tmEventCh = ch
 	clientID := a.tmYaziID
+	tmuxSocket := a.tmTmuxSocket
+	tmuxPane := a.tmTmuxPane
 
 	go func() {
 		defer close(ch)
-		tm.WatchYaziEvents(ctx, clientID, func(ev tm.YaziEvent) {
+		tm.WatchYaziEventsWithPane(ctx, clientID, tmuxSocket, tmuxPane, func(ev tm.YaziEvent) {
 			select {
 			case ch <- ev:
 			case <-ctx.Done():
@@ -235,8 +271,11 @@ func (a *App) handleTMYaziEvent(ev tm.YaziEvent) tea.Cmd {
 	if a.tmEventCh != nil {
 		cmds = append(cmds, waitForTMEventCmd(a.tmEventCh))
 	}
+	if ev.SenderID != "" && ev.SenderID != a.tmActiveYaziID {
+		a.tmActiveYaziID = ev.SenderID
+	}
 	switch ev.Kind {
-	case tm.YaziEventCD:
+	case tm.YaziEventCD, tm.YaziEventPaneCWD:
 		if cmd := a.processTMYaziCD(ev.URL); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -251,6 +290,9 @@ func (a *App) handleTMYaziCD(dir string) tea.Cmd {
 }
 
 func (a *App) processTMYaziCD(dir string) tea.Cmd {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
 	cleanDir := filepath.Clean(dir)
 	// Ignore echo from our own `ya emit-to` cd/reveal call to prevent feedback loops.
 	if a.tmLastEmittedPath != "" && cleanDir == a.tmLastEmittedPath {
@@ -258,11 +300,44 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 	}
 
 	newTC, err := a.engine.ResolveContext(cleanDir)
-	if err != nil || newTC.Dataset != a.tc.Dataset {
+	if err != nil {
+		// Yazi navigated outside any ZFS dataset (e.g., via zoxide to /tmp or ~/.config).
+		a.tmNonZFS = true
+		a.tmNonZFSDir = cleanDir
+		a.snapshots = nil
+		a.changedSnapNames = nil
+		a.changedLoading = false
+		a.tmCursor = 0
+		a.tmHoveredName = ""
+		a.tmFallbackDir = ""
+		a.tmFallbackAutoHover = ""
+		a.tmLastEmittedPath = ""
+		a.statusMsg = "Non-ZFS path"
 		return nil
 	}
 
+	wasNonZFS := a.tmNonZFS
+	datasetChanged := newTC.Dataset != a.tc.Dataset
 	relChanged := newTC.RelPath != a.tc.RelPath
+
+	a.tmNonZFS = false
+	a.tmNonZFSDir = ""
+
+	if datasetChanged || wasNonZFS {
+		a.tc = newTC
+		a.tc.IsDir = true
+		a.changedSnapCache = make(map[string]map[string]bool)
+		a.snapshots = nil
+		a.changedSnapNames = nil
+		a.tmCursor = 0
+		a.tmHoveredName = ""
+		a.tmFallbackDir = ""
+		a.tmFallbackAutoHover = ""
+		a.tmLastEmittedPath = ""
+		a.statusMsg = fmt.Sprintf("Dataset: %s (%s)", newTC.Dataset, displayRelOrRoot(newTC.RelPath))
+		return a.loadSnapshotsCmd()
+	}
+
 	a.tc.RelPath = newTC.RelPath
 	a.tc.LivePath = newTC.LivePath
 	a.tc.InitialSnap = newTC.InitialSnap
@@ -276,7 +351,7 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 		return a.loadSnapshotsCmd()
 	}
 
-	// Same RelPath, different snapshot or LIVE: move sidebar cursor to match Yazi.
+	// Same dataset & RelPath, different snapshot or LIVE: move sidebar cursor to match Yazi.
 	if newTC.InitialSnap == "" {
 		a.tmCursor = 0
 	} else {
@@ -291,7 +366,7 @@ func (a *App) processTMYaziCD(dir string) tea.Cmd {
 }
 
 func (a *App) processTMYaziHover(hoveredPath string) {
-	if strings.TrimSpace(hoveredPath) == "" {
+	if a.tmNonZFS || strings.TrimSpace(hoveredPath) == "" {
 		return
 	}
 	cleanPath := filepath.Clean(hoveredPath)
@@ -325,14 +400,31 @@ func (a *App) processTMYaziHover(hoveredPath string) {
 	}
 
 	desired, _ := a.tmDesiredAndFloorDir()
-	if dir == desired {
-		a.tmHoveredName = base
-		return
-	}
-	// Fallback check via ResolveContext in case hover arrived while viewing LIVE or another snap of same RelPath.
-	if newTC, err := a.engine.ResolveContext(dir); err == nil && newTC.Dataset == a.tc.Dataset && newTC.RelPath == a.tc.RelPath {
+	if dir == desired || a.tmDirMatchesCurrentRel(dir) {
 		a.tmHoveredName = base
 	}
+}
+
+// tmDirMatchesCurrentRel checks in pure memory (zero subprocess calls) whether dir is either
+// the current LivePath or `<Mountpoint>/.zfs/snapshot/<anySnap><RelPath>`.
+func (a *App) tmDirMatchesCurrentRel(dir string) bool {
+	if a.tc.Mountpoint == "" {
+		return false
+	}
+	cleanDir := filepath.Clean(dir)
+	if cleanDir == filepath.Clean(a.tc.LivePath) {
+		return true
+	}
+	snapPrefix := filepath.Join(filepath.Clean(a.tc.Mountpoint), ".zfs", "snapshot") + string(os.PathSeparator)
+	if !strings.HasPrefix(cleanDir, snapPrefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(cleanDir, snapPrefix)
+	var rel string
+	if idx := strings.IndexByte(rest, os.PathSeparator); idx >= 0 {
+		rel = "/" + filepath.ToSlash(rest[idx+1:])
+	}
+	return normalizeRelPath(rel) == normalizeRelPath(a.tc.RelPath)
 }
 
 func displayRelOrRoot(rel string) string {
@@ -367,6 +459,14 @@ func nearestExistingDir(target, floor string) string {
 }
 
 func (a *App) renderTMHeader() string {
+	if a.tmNonZFS {
+		title := fmt.Sprintf("%s %s %s",
+			headerTitleStyle.Render("⏱ TM"),
+			headerCompareStyle.Render("NON-ZFS"),
+			dimStyle.Render(truncateText(a.tmNonZFSDir, maxInt(a.width-16, 6))),
+		)
+		return headerBarStyle.Width(a.width).Render(title)
+	}
 	rel := displayRelOrRoot(a.tc.RelPath)
 	curLabel := "LIVE"
 	if snap, ok := a.selectedSnapshot(); ok {
@@ -383,6 +483,18 @@ func (a *App) renderTMHeader() string {
 func (a *App) renderTMSidebarPane(width, height int) string {
 	innerW := maxInt(width-2, 10)
 	innerH := maxInt(height-2, 1)
+
+	if a.tmNonZFS {
+		lines := []string{
+			"",
+			dimStyle.Render(truncateText(" Not inside a ZFS dataset", innerW)),
+			dimStyle.Render(truncateText(" "+a.tmNonZFSDir, innerW)),
+			"",
+			dimStyle.Render(truncateText(" Navigate to any ZFS path", innerW)),
+			dimStyle.Render(truncateText(" in Yazi to resume sync.", innerW)),
+		}
+		return renderLazygitBox("Timeline (non-ZFS)", "0/0", lines, width, height, true)
+	}
 
 	snaps := a.visibleSnapshots()
 	titleText := "Timeline"

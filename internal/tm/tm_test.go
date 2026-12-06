@@ -19,10 +19,14 @@ func TestBuildTmuxConfDisablesPrefixAndAvoidsAltHJKL(t *testing.T) {
 		"set -sg escape-time 0",
 		"set -g mouse on",
 		"bind-key -n F6 select-pane -t :.+",
-		"bind-key -n [ send-keys -t tm:0.0 j",
-		"bind-key -n ] send-keys -t tm:0.0 k",
-		"bind-key -n Q send-keys -t tm:0.0 Q",
+		"bind-key -n [ if-shell -F",
+		"send-keys -t tm:0.0 j",
+		"bind-key -n ] if-shell -F",
+		"send-keys -t tm:0.0 k",
+		"bind-key -n Q if-shell -F",
+		"send-keys -t tm:0.0 Q",
 		"allow-passthrough on",
+		"extended-keys on",
 		`set-hook -g pane-exited "kill-server"`,
 	} {
 		if !strings.Contains(conf, want) {
@@ -31,8 +35,8 @@ func TestBuildTmuxConfDisablesPrefixAndAvoidsAltHJKL(t *testing.T) {
 	}
 
 	nestedConf := BuildTmuxConfWithNested(true)
-	if !strings.Contains(nestedConf, "allow-passthrough off") || strings.Contains(nestedConf, "allow-passthrough on") {
-		t.Errorf("expected nested tmux conf to disable allow-passthrough, got:\n%s", nestedConf)
+	if !strings.Contains(nestedConf, "allow-passthrough on") {
+		t.Errorf("expected nested tmux conf to keep allow-passthrough on to avoid terminal probe stalls, got:\n%s", nestedConf)
 	}
 
 	if !IsInsideMultiplexer(func(k string) string {
@@ -180,13 +184,14 @@ func TestBuildSidebarAndYaziArgs(t *testing.T) {
 		CWDFile:    "/tmp/cwd.out",
 		MockDir:    "/tmp/mock",
 	}
-	gotSidebar := BuildSidebarArgs(opts, "/usr/local/bin/lazyzfs", "4242", "lazyzfs-tm-1")
+	gotSidebar := BuildSidebarArgs(opts, "/usr/local/bin/lazyzfs", "4242", "lazyzfs-tm-1", "tm:0.1")
 	wantSidebar := []string{
 		"/usr/local/bin/lazyzfs",
 		"--no-elevate",
 		"--tm-sidebar",
 		"--tm-yazi-id", "4242",
 		"--tm-tmux-socket", "lazyzfs-tm-1",
+		"--tm-tmux-pane", "tm:0.1",
 		"--config", "/home/dk/.config/lazyzfs/config.toml",
 		"--mock", "/tmp/mock",
 		"--cwd-file", "/tmp/cwd.out",
@@ -194,6 +199,17 @@ func TestBuildSidebarAndYaziArgs(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotSidebar, wantSidebar) {
 		t.Fatalf("BuildSidebarArgs mismatch:\ngot:  %#v\nwant: %#v", gotSidebar, wantSidebar)
+	}
+
+	// Outer tmux mode omits --tm-tmux-socket and passes the native pane ID.
+	gotOuterSidebar := BuildSidebarArgs(opts, "/usr/local/bin/lazyzfs", "4242", "", "%12")
+	for _, s := range gotOuterSidebar {
+		if s == "--tm-tmux-socket" {
+			t.Fatalf("expected outer tmux sidebar args to omit --tm-tmux-socket, got: %#v", gotOuterSidebar)
+		}
+	}
+	if !strings.Contains(strings.Join(gotOuterSidebar, " "), "--tm-tmux-pane %12") {
+		t.Fatalf("expected outer tmux sidebar args to contain --tm-tmux-pane %%12, got: %#v", gotOuterSidebar)
 	}
 
 	gotYazi := BuildYaziArgs("/usr/bin/yazi", "4242", "/tmp/cwd.out", "/mnt/tank/my proj")
@@ -224,5 +240,22 @@ func TestStripEnvKeyAndNormalizePercent(t *testing.T) {
 	}
 	if normalizeSidebarPercent(90) != maxSidebarPercent {
 		t.Fatalf("expected clamped max percent")
+	}
+}
+
+func TestParseProcStatAndSenderID(t *testing.T) {
+	comm, ppid, ok := parseProcStat("12345 (yazi) S 6789 12345 12345 0 -1 4194304 100 0 0 0")
+	if !ok || comm != "yazi" || ppid != 6789 {
+		t.Fatalf("parseProcStat = (%q, %d, %v), want (yazi, 6789, true)", comm, ppid, ok)
+	}
+	// Process name containing spaces and parentheses.
+	comm2, ppid2, ok2 := parseProcStat("42 (my (app) v2) R 100 42 42")
+	if !ok2 || comm2 != "my (app) v2" || ppid2 != 100 {
+		t.Fatalf("parseProcStat nested parens = (%q, %d, %v)", comm2, ppid2, ok2)
+	}
+
+	ev, ok := ParseYaSubEventLine(`cd,0,55555,{"tab":1,"url":"/mnt/tank/other"}`, "")
+	if !ok || ev.SenderID != "55555" || ev.URL != "/mnt/tank/other" {
+		t.Fatalf("ParseYaSubEventLine wildcard = (%+v, %v)", ev, ok)
 	}
 }

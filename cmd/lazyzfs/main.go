@@ -32,6 +32,7 @@ func main() {
 		tmSidebar          bool
 		tmYaziID           string
 		tmTmuxSocket       string
+		tmTmuxPane         string
 	)
 
 	flag.StringVar(&configPath, "config", "", "Path to custom config.toml")
@@ -46,6 +47,7 @@ func main() {
 	flag.BoolVar(&tmSidebar, "tm-sidebar", false, "Internal: launch timeline sidebar synced with Yazi (used by `lazyzfs tm`)")
 	flag.StringVar(&tmYaziID, "tm-yazi-id", "", "Internal: Yazi client ID for DDS sync")
 	flag.StringVar(&tmTmuxSocket, "tm-tmux-socket", "", "Internal: ephemeral tmux socket name for pane focus")
+	flag.StringVar(&tmTmuxPane, "tm-tmux-pane", "", "Internal: right-hand Yazi tmux pane target")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] [path]                               Launch interactive TUI (default: current directory)\n")
@@ -156,6 +158,7 @@ func main() {
 		TMSidebar:    tmSidebar,
 		TMYaziID:     tmYaziID,
 		TMTmuxSocket: tmTmuxSocket,
+		TMTmuxPane:   tmTmuxPane,
 	}); err != nil {
 		fatal(err)
 	}
