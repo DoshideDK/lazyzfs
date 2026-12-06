@@ -81,6 +81,23 @@ lazyzfs tm --width 24 .    # 自定义左侧时间轴宽度百分比（18-50）
 - **任意窗格 `[` / `]` 快速穿越**：无论焦点在左侧时间轴还是右侧 Yazi，直接按 `[`（更旧快照）/ `]`（更新快照 / LIVE）即可原地穿越，无需切焦点。
 - **嵌套 tmux 零冲突**：内部使用独立 socket + `prefix None` + `status off` + `escape-time 0`，完全不拦截外层总控 `tmux` 的 prefix 和 `Alt+h/j/k/l`；使用 `F6`（或左侧按 `Tab`/`Enter`、鼠标点击）切换左右焦点，按 `q` 退出不改 shell 目录，任意窗格按 `Q` 退出并 `cd` 到当前目录。
 
+### 4. Yazi 快照恢复插件（`r` 键复用）
+
+在只读 ZFS 快照路径（`/.zfs/snapshot/<snap>/...`）中，Yazi 默认的 `r`（重命名）不可用。安装内置插件后：
+- 在 `/.zfs/snapshot/<snap>/...` 路径下按 `r`：弹窗确认并将选中项（支持多选）执行 **Hard 恢复**（`lazyzfs restore --hard`，默认自动创建 `pre-restore_*` 安全快照）回到对应 Live 路径；
+- 在非快照路径（包括可写的 ZFS Live 目录）下按 `r`：自动回退为 Yazi 原生重命名，完全不影响日常使用；
+- 在单独启动的 `yazi` 与 `lazyzfs tm`（`ztm`）中均可生效。
+
+一键安装（会安全无损地合并到已有 `~/.config/yazi/keymap.toml`，不会覆盖原有配置）：
+
+```bash
+# 方式 1：直接通过 lazyzfs CLI 安装（默认 hard 模式，可选 --mode soft）
+lazyzfs init yazi --install
+
+# 方式 2：仓库内脚本
+./scripts/install-yazi-plugin.sh
+```
+
 ---
 
 ## 配置

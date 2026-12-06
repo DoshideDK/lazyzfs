@@ -58,7 +58,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] drop [-m name | ref] [path]          Destroy a ZFS snapshot (zdrop equivalent)\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] path [--live|--snap-root|-s ref]     Resolve snapshot/live path for shell cd\n")
 		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] step [--all] <older|newer|live>      Step to adjacent changed snapshot (for Yazi)\n")
-		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] init zsh                             Print zsh wrappers & completion script\n\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] init zsh                             Print zsh wrappers & completion script\n")
+		fmt.Fprintf(os.Stderr, "  lazyzfs [flags] init yazi [--install]                Print or install Yazi ZFS snapshot restore plugin\n\n")
 		fmt.Fprintf(os.Stderr, "Flags:\n")
 		flag.PrintDefaults()
 	}

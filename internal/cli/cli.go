@@ -362,6 +362,7 @@ func runRestore(svc core.Engine, cfg *config.Config, args []string, defaultTarge
 		}
 		if snapMatches || (isHeadRef(first) && !liveExists) {
 			snapRef = first
+			snapExplicit = true
 			targets = append(targets, beforeSep[1:]...)
 			targets = append(targets, afterSep...)
 		} else {
@@ -391,7 +392,11 @@ func runRestore(svc core.Engine, cfg *config.Config, args []string, defaultTarge
 			fmt.Fprintf(stderr, "Error: %v\n", err)
 			return 1
 		}
-		chosen, err := core.ResolveHeadRef(snaps, snapRef)
+		effectiveSnapRef := snapRef
+		if !snapExplicit && tc.InitialSnap != "" {
+			effectiveSnapRef = tc.InitialSnap
+		}
+		chosen, err := core.ResolveHeadRef(snaps, effectiveSnapRef)
 		if err != nil {
 			fmt.Fprintf(stderr, "Error: %v\n", err)
 			return 1
@@ -790,18 +795,20 @@ func runCompleteSnaps(svc core.Engine, args []string, defaultTarget string, stdo
 
 func runInit(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "Usage: lazyzfs init <zsh>")
+		fmt.Fprintln(stderr, "Usage: lazyzfs init <zsh|yazi>")
 		return 2
 	}
 	switch args[0] {
 	case "zsh":
 		fmt.Fprint(stdout, ZshInitScript)
 		return 0
+	case "yazi":
+		return runInitYazi(args[1:], stdout, stderr)
 	case "-h", "--help":
-		fmt.Fprintln(stdout, "Usage: lazyzfs init <zsh>")
+		fmt.Fprintln(stdout, "Usage: lazyzfs init <zsh|yazi>")
 		return 0
 	default:
-		fmt.Fprintf(stderr, "Error: unsupported shell %q (supported: zsh)\n", args[0])
+		fmt.Fprintf(stderr, "Error: unsupported init target %q (supported: zsh, yazi)\n", args[0])
 		return 2
 	}
 }
