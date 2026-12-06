@@ -1,6 +1,9 @@
 package tm
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -314,5 +317,86 @@ func TestNestedTmuxNoEscapeSequenceLeakRegression(t *testing.T) {
 		return ""
 	}) {
 		t.Errorf("ShouldDisablePassthrough should be false for direct local xterm-kitty")
+	}
+
+	// 4. Nested/SSH Yazi launch argv MUST unset TMUX and TMUX_PANE so Yazi cannot execute
+	// `tmux set -p allow-passthrough on` and bypass allow-passthrough off.
+	nestedLaunch := BuildYaziLaunchArgs("/usr/bin/yazi", "42", "", "/tmp", true)
+	wantNestedLaunch := []string{"env", "-u", "TMUX", "-u", "TMUX_PANE", "/usr/bin/yazi", "--client-id", "42", "/tmp"}
+	if !reflect.DeepEqual(nestedLaunch, wantNestedLaunch) {
+		t.Fatalf("BuildYaziLaunchArgs(nested=true) = %#v, want %#v", nestedLaunch, wantNestedLaunch)
+	}
+	directLaunch := BuildYaziLaunchArgs("/usr/bin/yazi", "42", "", "/tmp", false)
+	wantDirectLaunch := []string{"/usr/bin/yazi", "--client-id", "42", "/tmp"}
+	if !reflect.DeepEqual(directLaunch, wantDirectLaunch) {
+		t.Fatalf("BuildYaziLaunchArgs(nested=false) = %#v, want %#v", directLaunch, wantDirectLaunch)
+	}
+}
+
+// TestNestedTmuxYaziZeroKittyAPCLeakPTY runs a real ephemeral tmux + Yazi session attached to a
+// PTY when tmux, yazi, and python3 are available locally, verifying at the raw byte-stream level
+// that zero Kitty Graphics APC sequences (\x1b_Gi=...) leak out of the inner tmux.
+func TestNestedTmuxYaziZeroKittyAPCLeakPTY(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	yaziBin, err := exec.LookPath("yazi")
+	if err != nil {
+		t.Skip("yazi not installed")
+	}
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+
+	tmpDir := t.TempDir()
+	confPath := filepath.Join(tmpDir, "tmux.conf")
+	if err := os.WriteFile(confPath, []byte(BuildTmuxConfWithNested(true)), 0o600); err != nil {
+		t.Fatalf("write tmux.conf: %v", err)
+	}
+	launchArgs := BuildYaziLaunchArgs(yaziBin, "987654321", "", tmpDir, true)
+
+	pyScript := `
+import json, os, pty, select, subprocess, sys, time
+conf, launch_json = sys.argv[1], sys.argv[2]
+launch = json.loads(launch_json)
+sock = f"lazyzfs-test-noleak-{os.getpid()}"
+env = dict(os.environ)
+env.pop("TMUX", None)
+env["TERM"] = "tmux-256color"
+env["SSH_CONNECTION"] = "10.0.0.2 50000 10.0.0.1 22"
+subprocess.run(["tmux", "-L", sock, "-f", conf, "new-session", "-d", "-s", "tm", "-x", "100", "-y", "30", "--"] + launch, env=env, check=True)
+master, slave = pty.openpty()
+proc = subprocess.Popen(["tmux", "-L", sock, "attach-session", "-t", "tm"], env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+chunks = []
+deadline = time.monotonic() + 1.5
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            data = os.read(master, 65536)
+            if not data:
+                break
+            chunks.append(data)
+        except OSError:
+            break
+subprocess.run(["tmux", "-L", sock, "kill-server"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+proc.wait(timeout=3)
+os.close(master)
+raw = b"".join(chunks)
+for needle in (b"\x1b_G", b"Gi=", b"L3lhemkt", b"\x1b]0;", b"\x1b]2;"):
+    if needle in raw:
+        print(f"LEAKED:{needle!r}")
+        sys.exit(1)
+print("CLEAN")
+`
+	launchJSON := `["` + strings.Join(launchArgs, `","`) + `"]`
+	out, err := exec.Command(pyBin, "-c", pyScript, confPath, launchJSON).CombinedOutput()
+	if err != nil {
+		t.Fatalf("PTY escape-sequence leak check failed: %v\noutput: %s", err, string(out))
+	}
+	if !strings.Contains(string(out), "CLEAN") {
+		t.Fatalf("unexpected PTY check output: %s", string(out))
 	}
 }

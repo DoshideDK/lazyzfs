@@ -161,7 +161,9 @@ func runInEphemeralTmux(opts Options, tmuxBin, yaziBin, selfBin, clientID, initi
 	sidebarArgs := BuildSidebarArgs(opts, selfBin, clientID, socketName, "tm:0.1")
 	// Do not pass --cwd-file to Yazi directly so pressing 'q' leaves the parent shell's cwd unchanged.
 	// Pressing 'Q' from either pane forwards to the sidebar, which writes CWDFile and exits.
-	yaziArgs := BuildYaziArgs(yaziBin, clientID, "", yaziTarget)
+	// When nested/SSH, unset TMUX/TMUX_PANE for Yazi so Yazi does NOT run `tmux set -p allow-passthrough on`
+	// and unwrap Kitty Graphics APC probes into the outer tmux as garbage window titles.
+	yaziArgs := BuildYaziLaunchArgs(yaziBin, clientID, "", yaziTarget, disablePassthrough)
 
 	cleanEnv := StripEnvKey(os.Environ(), "TMUX")
 
@@ -340,6 +342,18 @@ func BuildYaziArgs(yaziBin, clientID, cwdFile, initialDir string) []string {
 		args = append(args, initialDir)
 	}
 	return args
+}
+
+// BuildYaziLaunchArgs builds the argv for launching Yazi inside the ephemeral tmux pane.
+// When unsetTMUX is true (nested tmux/screen or remote SSH), it prefixes `env -u TMUX -u TMUX_PANE`
+// so Yazi cannot override our `allow-passthrough off` via `tmux set -p allow-passthrough on` and
+// leak raw Kitty Graphics APC probes (\x1b_Gi=...,a=q,...\x1b\\) into the outer tmux title.
+func BuildYaziLaunchArgs(yaziBin, clientID, cwdFile, initialDir string, unsetTMUX bool) []string {
+	base := BuildYaziArgs(yaziBin, clientID, cwdFile, initialDir)
+	if !unsetTMUX {
+		return base
+	}
+	return append([]string{"env", "-u", "TMUX", "-u", "TMUX_PANE"}, base...)
 }
 
 // EmitYaziCD sends a DDS `cd` command to the target Yazi instance without restarting it.
