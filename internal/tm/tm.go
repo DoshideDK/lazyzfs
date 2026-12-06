@@ -123,6 +123,15 @@ func runInOuterTmux(opts Options, tmuxBin, yaziBin, selfBin, clientID, initialDi
 		}
 	}()
 
+	// When running inside a remote SSH session's tmux, disable pane-level passthrough while Yazi
+	// runs so Yazi's Kitty Graphics APC probes cannot leak through SSH into a local outer tmux/title.
+	if IsRemoteSSH(os.Getenv) && currentPane != "" {
+		_ = exec.Command(tmuxBin, "set-option", "-pq", "-t", currentPane, "allow-passthrough", "off").Run()
+		defer func() {
+			_ = exec.Command(tmuxBin, "set-option", "-puq", "-t", currentPane, "allow-passthrough").Run()
+		}()
+	}
+
 	// Run native Yazi directly in the current pane with full terminal & outer tmux fidelity.
 	yaziArgs := BuildYaziArgs(yaziBin, clientID, "", yaziTarget)
 	yaziCmd := exec.Command(yaziArgs[0], yaziArgs[1:]...)
@@ -143,9 +152,9 @@ func runInEphemeralTmux(opts Options, tmuxBin, yaziBin, selfBin, clientID, initi
 	}
 	defer os.RemoveAll(tmpDir)
 
-	inMultiplexer := IsInsideMultiplexer(os.Getenv)
+	disablePassthrough := ShouldDisablePassthrough(os.Getenv)
 	confPath := filepath.Join(tmpDir, "tmux.conf")
-	if err := os.WriteFile(confPath, []byte(BuildTmuxConfWithNested(inMultiplexer)), 0o600); err != nil {
+	if err := os.WriteFile(confPath, []byte(BuildTmuxConfWithNested(disablePassthrough)), 0o600); err != nil {
 		return fmt.Errorf("write ephemeral tmux.conf: %w", err)
 	}
 
@@ -220,6 +229,21 @@ func IsInsideMultiplexer(getenv func(string) string) bool {
 	return strings.HasPrefix(term, "tmux") || strings.HasPrefix(term, "screen")
 }
 
+// IsRemoteSSH reports whether the current process is running inside an SSH session.
+func IsRemoteSSH(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	return getenv("SSH_CONNECTION") != "" || getenv("SSH_TTY") != "" || getenv("SSH_CLIENT") != ""
+}
+
+// ShouldDisablePassthrough reports whether tmux allow-passthrough must be kept OFF to prevent
+// Yazi's Kitty Graphics APC probes (\x1b_Gi=...,a=q,...\x1b\\) from leaking into an outer tmux
+// or SSH terminal title.
+func ShouldDisablePassthrough(getenv func(string) string) bool {
+	return IsInsideMultiplexer(getenv) || IsRemoteSSH(getenv)
+}
+
 // BuildTmuxConf returns an isolated tmux configuration assuming a direct terminal (non-nested).
 func BuildTmuxConf() string {
 	return BuildTmuxConfWithNested(false)
@@ -231,16 +255,17 @@ func BuildTmuxConf() string {
 // when focus is on the sidebar or Yazi itself (passing them through inside nvim, fzf, zoxide, or
 // subshells).
 //
-// CRITICAL: When nested inside an outer tmux/screen (including SSH from local tmux where $TERM is
-// tmux-*/screen-*), allow-passthrough MUST remain OFF. Otherwise inner tmux unwraps Yazi's DCS
-// tmux passthrough into raw Kitty Graphics APC sequences (`\x1b_Gi=...,a=q,...\x1b\\`), which
-// leak into the outer tmux as garbage window titles/text.
+// CRITICAL: When nested inside an outer tmux/screen or running over SSH, allow-passthrough MUST
+// be set OFF synchronously (`set -gq allow-passthrough off`, NEVER async `if-shell -b` which races
+// against fast Yazi startup). Otherwise inner tmux unwraps Yazi's DCS tmux passthrough into raw
+// Kitty Graphics APC sequences (`\x1b_Gi=...,a=q,...\x1b\\`), leaking garbage into window titles.
 func BuildTmuxConfWithNested(nested bool) string {
-	passthroughLine := `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough on'`
+	passthroughLine := `set -gq allow-passthrough on`
 	if nested {
-		passthroughLine = `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 303 ]' 'set -g allow-passthrough off'`
+		passthroughLine = `set -gq allow-passthrough off`
 	}
-	extendedKeysLine := `if-shell -b '[ "$(tmux -V | sed -E "s/[^0-9.]//g" | awk -F. "{print \$1*100+\$2}")" -ge 302 ]' 'set -s extended-keys on; set -g extended-keys-format csi-u'`
+	extendedKeysLine := `set -sq extended-keys on`
+	extendedKeysFmtLine := `set -gq extended-keys-format csi-u`
 	yaziOrSidebarCond := `#{||:#{==:#{pane_index},0},#{==:#{pane_current_command},yazi}}`
 	return strings.Join([]string{
 		"# Ephemeral lazyzfs Time Machine layout configuration",
@@ -255,8 +280,6 @@ func BuildTmuxConfWithNested(nested bool) string {
 		"set -g focus-events on",
 		`set -g default-terminal "tmux-256color"`,
 		`set -ga terminal-overrides ",*:Tc"`,
-		`set -ga update-environment "TERM"`,
-		`set -ga update-environment "TERM_PROGRAM"`,
 		`set -g pane-border-style "fg=colour238"`,
 		`set -g pane-active-border-style "fg=colour39"`,
 		// F6 switches focus between left Timeline and right Yazi without colliding with Alt+hjkl or outer prefix.
@@ -266,10 +289,10 @@ func BuildTmuxConfWithNested(nested bool) string {
 		fmt.Sprintf("bind-key -n ] if-shell -F '%s' 'send-keys -t tm:0.0 k' 'send-keys ]'", yaziOrSidebarCond),
 		// Q quits Time Machine and writes CWDFile only when focus is on sidebar or Yazi.
 		fmt.Sprintf("bind-key -n Q if-shell -F '%s' 'send-keys -t tm:0.0 Q' 'send-keys Q'", yaziOrSidebarCond),
-		// Only enable passthrough when NOT nested inside an outer tmux/screen so Yazi's Kitty APC probes
-		// never leak as raw text/title garbage into an outer tmux session.
+		// Synchronous passthrough setting: OFF whenever nested or over SSH to prevent Kitty APC leaks.
 		passthroughLine,
 		extendedKeysLine,
+		extendedKeysFmtLine,
 		// Exiting either pane cleanly closes the entire Time Machine session.
 		`set-hook -g pane-exited "kill-server"`,
 		"",

@@ -261,20 +261,21 @@ func TestParseProcStatAndSenderID(t *testing.T) {
 }
 
 // TestNestedTmuxNoEscapeSequenceLeakRegression guards against a recurring regression where
-// nested tmux (including SSH from local tmux with TERM=tmux-256color) enables allow-passthrough
-// or title mutations, causing Yazi's Kitty Graphics APC probes (\x1b_Gi=...,a=q,...\x1b\\) to
-// leak into the outer tmux as garbage window titles.
+// nested tmux or SSH sessions enable allow-passthrough, use async if-shell -b (which races
+// against fast Yazi startup), or allow title mutations, causing Yazi's Kitty Graphics APC probes
+// (\x1b_Gi=...,a=q,...\x1b\\) to leak into the outer tmux as garbage window titles.
 func TestNestedTmuxNoEscapeSequenceLeakRegression(t *testing.T) {
-	// 1. Direct terminal may enable passthrough.
+	// 1. Direct local terminal may enable passthrough synchronously.
 	direct := BuildTmuxConfWithNested(false)
-	if !strings.Contains(direct, "allow-passthrough on") {
-		t.Fatalf("direct terminal tmux conf should enable allow-passthrough")
+	if !strings.Contains(direct, "set -gq allow-passthrough on") {
+		t.Fatalf("direct terminal tmux conf should enable allow-passthrough synchronously")
 	}
 
-	// 2. Nested multiplexer MUST disable allow-passthrough AND disable all title mutations.
+	// 2. Nested/SSH multiplexer MUST disable allow-passthrough SYNCHRONOUSLY (no async if-shell -b race)
+	// and disable all title mutations.
 	nested := BuildTmuxConfWithNested(true)
 	for _, mustContain := range []string{
-		"allow-passthrough off",
+		"set -gq allow-passthrough off",
 		"set -g set-titles off",
 		"set -g allow-rename off",
 		"set -g automatic-rename off",
@@ -283,19 +284,35 @@ func TestNestedTmuxNoEscapeSequenceLeakRegression(t *testing.T) {
 			t.Errorf("nested tmux conf missing anti-leak setting %q:\n%s", mustContain, nested)
 		}
 	}
-	if strings.Contains(nested, "allow-passthrough on") {
-		t.Errorf("REGRESSION: nested tmux conf MUST NOT enable allow-passthrough on (leaks Kitty APC sequences to outer tmux)")
+	for _, forbidden := range []string{
+		"allow-passthrough on",
+		"if-shell -b",
+		"TERM_PROGRAM",
+	} {
+		if strings.Contains(nested, forbidden) {
+			t.Errorf("REGRESSION: nested tmux conf MUST NOT contain %q (causes Kitty APC leak):\n%s", forbidden, nested)
+		}
 	}
 
-	// 3. SSH from local tmux (TMUX unset, TERM=tmux-256color or screen-256color) MUST be detected as nested.
-	for _, term := range []string{"tmux-256color", "tmux", "screen-256color", "screen"} {
-		if !IsInsideMultiplexer(func(k string) string {
-			if k == "TERM" {
-				return term
-			}
-			return ""
-		}) {
-			t.Errorf("IsInsideMultiplexer must return true for TERM=%q (SSH from local multiplexer)", term)
+	// 3. SSH from local tmux (TMUX unset, TERM=tmux-256color/screen) or any SSH session MUST disable passthrough.
+	for _, envCase := range []map[string]string{
+		{"TERM": "tmux-256color"},
+		{"TERM": "tmux"},
+		{"TERM": "screen-256color"},
+		{"TMUX": "/tmp/tmux-1000/default,1,0"},
+		{"SSH_CONNECTION": "10.0.0.2 51234 10.0.0.1 22", "TERM": "xterm-256color"},
+		{"SSH_TTY": "/dev/pts/1", "TERM": "xterm-kitty"},
+	} {
+		if !ShouldDisablePassthrough(func(k string) string { return envCase[k] }) {
+			t.Errorf("ShouldDisablePassthrough must return true for env %v", envCase)
 		}
+	}
+	if ShouldDisablePassthrough(func(k string) string {
+		if k == "TERM" {
+			return "xterm-kitty"
+		}
+		return ""
+	}) {
+		t.Errorf("ShouldDisablePassthrough should be false for direct local xterm-kitty")
 	}
 }
