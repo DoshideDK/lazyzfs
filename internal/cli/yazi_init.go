@@ -12,14 +12,30 @@ import (
 const yaziPluginDirName = "zfs-restore.yazi"
 
 // YaziRestorePluginScript is the Yazi Lua plugin emitted/installed by `lazyzfs init yazi`.
-// Inside read-only ZFS snapshot paths (`/.zfs/snapshot/<snap>/...`), pressing `r` confirms
-// and restores selected/hovered items to LIVE via `lazyzfs restore`. Outside snapshot paths
-// (including writable ZFS live directories), it falls back to Yazi's native `rename`.
+// Only inside real local ZFS snapshot paths (`/.zfs/snapshot/<snap>/...`) on Linux with
+// `lazyzfs` available, pressing `r` confirms and restores selected/hovered items to LIVE
+// via `lazyzfs restore`. Everywhere else (macOS, non-ZFS directories, remote VFS, or
+// writable ZFS live directories), it falls back cleanly to Yazi's native `rename`.
 const YaziRestorePluginScript = `--- @since 25.5.31
--- lazyzfs Yazi plugin: in ZFS read-only snapshot paths (/.zfs/snapshot/<snap>/...),
+-- lazyzfs Yazi plugin: in real local ZFS read-only snapshot paths (/.zfs/snapshot/<snap>/...),
 -- pressing r restores selected/hovered items to their corresponding LIVE path via
--- lazyzfs restore. Outside snapshot paths (including writable ZFS live directories),
--- it falls back seamlessly to Yazi's built-in rename.
+-- lazyzfs restore. On non-Linux hosts, non-ZFS directories, remote VFS paths, writable
+-- ZFS live directories, or machines without lazyzfs, it falls back seamlessly to Yazi's
+-- built-in rename.
+
+local function emit(cmd, args)
+	if ya.emit then
+		ya.emit(cmd, args)
+	elseif ya.mgr_emit then
+		ya.mgr_emit(cmd, args)
+	elseif ya.manager_emit then
+		ya.manager_emit(cmd, args)
+	end
+end
+
+local function is_local_path(path)
+	return type(path) == "string" and path:sub(1, 1) == "/"
+end
 
 local function url_to_string(u)
 	if type(u) == "userdata" or type(u) == "table" then
@@ -34,7 +50,7 @@ local function url_to_string(u)
 end
 
 local function parse_zfs_snapshot_path(path)
-	if not path or path == "" then
+	if not is_local_path(path) then
 		return nil, nil, nil
 	end
 	local mountpoint, snap, rel = path:match("^(.+)/%.zfs/snapshot/([^/]+)(.*)$")
@@ -45,10 +61,31 @@ local function parse_zfs_snapshot_path(path)
 end
 
 local function is_inside_zfs_snapshot_dir(path)
-	if not path or path == "" then
+	if not is_local_path(path) then
 		return false
 	end
 	return path:find("/%.zfs/snapshot/", 1, false) ~= nil or path:match("/%.zfs/snapshot$") ~= nil
+end
+
+local function is_zfs_filesystem(path)
+	if not is_local_path(path) then
+		return false
+	end
+	local ok, output = pcall(function()
+		return Command("stat"):arg("-f"):arg("-c"):arg("%T:%t"):arg(path):output()
+	end)
+	if not ok or not output or not output.status or not output.status.success then
+		return false
+	end
+	local out = (output.stdout or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+	return out:match("^zfs:") ~= nil or out:match(":2fc12fc1$") ~= nil
+end
+
+local function has_lazyzfs()
+	local ok, status = pcall(function()
+		return Command("sh"):arg("-c"):arg("command -v lazyzfs >/dev/null 2>&1"):status()
+	end)
+	return ok and status ~= nil and status.success == true
 end
 
 local collect_state = ya.sync(function()
@@ -75,7 +112,7 @@ local collect_state = ya.sync(function()
 end)
 
 local function fallback_rename()
-	ya.emit("rename", { cursor = "before_ext" })
+	emit("rename", { cursor = "before_ext" })
 end
 
 local function notify(msg, level, timeout)
@@ -119,6 +156,10 @@ end
 
 return {
 	entry = function(_, job)
+		if ya.target_os and ya.target_os() ~= "linux" then
+			return fallback_rename()
+		end
+
 		local mode = "hard"
 		if job and job.args and job.args[1] then
 			local arg = tostring(job.args[1]):lower()
@@ -129,19 +170,9 @@ return {
 
 		local targets, cwd = collect_state()
 
-		-- Outside ZFS snapshot paths: preserve default Yazi rename behavior untouched.
-		if not is_inside_zfs_snapshot_dir(cwd) then
-			local any_snap = false
-			for _, p in ipairs(targets) do
-				local _, snap = parse_zfs_snapshot_path(p)
-				if snap then
-					any_snap = true
-					break
-				end
-			end
-			if not any_snap then
-				return fallback_rename()
-			end
+		-- Only activate inside real local ZFS snapshot directories with lazyzfs available.
+		if not is_inside_zfs_snapshot_dir(cwd) or not is_zfs_filesystem(cwd) or not has_lazyzfs() then
+			return fallback_rename()
 		end
 
 		if #targets == 0 then
@@ -164,7 +195,7 @@ return {
 			return notify("Selected item is not inside a ZFS snapshot.", "warn", 3)
 		end
 
-		ya.emit("escape", { visual = true })
+		emit("escape", { visual = true })
 
 		local ok = ya.confirm({
 			pos = { "center", w = 72, h = 14 },
@@ -196,7 +227,7 @@ return {
 			return notify("Restore failed: " .. detail, "error", 8)
 		end
 
-		ya.emit("escape", { select = true })
+		emit("escape", { select = true })
 		notify(
 			string.format("Restored %d item(s) from @%s to LIVE (%s).", #snap_targets, first_snap, mode),
 			"info",
@@ -213,11 +244,21 @@ var (
 )
 
 // YaziKeymapEntry returns the single TOML inline-table line for binding `r` to zfs-restore.
+// It is scoped to Linux (`for = "linux"`) and guards plugin invocation in shell so shared
+// dotfiles never attempt to load zfs-restore.yazi on macOS/Windows, non-ZFS directories,
+// or machines where lazyzfs or the plugin file is not installed.
 func YaziKeymapEntry(mode string) string {
+	pluginCmd := "ya emit plugin zfs-restore"
+	desc := "Rename (or hard-restore to LIVE in ZFS snapshots)"
 	if mode == "soft" {
-		return `{ on = "r", run = "plugin zfs-restore soft", desc = "Rename (or soft-restore to LIVE in ZFS snapshots)" }`
+		pluginCmd = "ya emit plugin zfs-restore soft"
+		desc = "Rename (or soft-restore to LIVE in ZFS snapshots)"
 	}
-	return `{ on = "r", run = "plugin zfs-restore", desc = "Rename (or hard-restore to LIVE in ZFS snapshots)" }`
+	runCmd := fmt.Sprintf(
+		`shell -- case "$PWD" in */.zfs/snapshot|*/.zfs/snapshot/*) case "$(stat -f -c "%%T:%%t" "$PWD" 2>/dev/null)" in zfs:*|*:2fc12fc1|*:2FC12FC1) if command -v lazyzfs >/dev/null 2>&1 && [ -f "${YAZI_CONFIG_HOME:-$HOME/.config/yazi}/plugins/zfs-restore.yazi/main.lua" ]; then %s; exit 0; fi ;; esac ;; esac; ya emit rename --cursor=before_ext`,
+		pluginCmd,
+	)
+	return fmt.Sprintf(`{ on = "r", for = "linux", run = '%s', desc = "%s" }`, runCmd, desc)
 }
 
 // MergeYaziKeymapTOML safely and idempotently merges the zfs-restore `r` keybinding into an

@@ -48,8 +48,11 @@ func TestMergeYaziKeymapTOML(t *testing.T) {
 		if status != "created" {
 			t.Fatalf("status = %q, want created", status)
 		}
-		if !strings.Contains(out, "[mgr]") || !strings.Contains(out, `run = "plugin zfs-restore"`) {
+		if !strings.Contains(out, "[mgr]") || !strings.Contains(out, `for = "linux"`) || !strings.Contains(out, `ya emit plugin zfs-restore;`) {
 			t.Errorf("unexpected created keymap:\n%s", out)
+		}
+		if !strings.Contains(out, `stat -f -c "%T:%t" "$PWD"`) || !strings.Contains(out, `ya emit rename --cursor=before_ext`) {
+			t.Errorf("expected ZFS guard and rename fallback in keymap:\n%s", out)
 		}
 	})
 
@@ -74,7 +77,7 @@ prepend_keymap = [
 		if !strings.Contains(out, `{ on = ["g", "r"], run = "cd /", desc = "Go root" },`) {
 			t.Errorf("expected trailing comma added to previous last entry:\n%s", out)
 		}
-		if !strings.Contains(out, `{ on = "r", run = "plugin zfs-restore"`) {
+		if !strings.Contains(out, `{ on = "r", for = "linux",`) || !strings.Contains(out, `ya emit plugin zfs-restore;`) {
 			t.Errorf("expected zfs-restore binding inserted:\n%s", out)
 		}
 
@@ -92,7 +95,7 @@ prepend_keymap = [
 		if err != nil {
 			t.Fatalf("mode switch error: %v", err)
 		}
-		if status3 != "updated" || !strings.Contains(out3, `run = "plugin zfs-restore soft"`) {
+		if status3 != "updated" || !strings.Contains(out3, `ya emit plugin zfs-restore soft;`) {
 			t.Fatalf("expected updated to soft mode, got status=%q:\n%s", status3, out3)
 		}
 	})
@@ -111,8 +114,23 @@ prepend_keymap = [
 		if err != nil {
 			t.Fatalf("forced merge failed: %v", err)
 		}
-		if status != "updated" || !strings.Contains(out, `run = "plugin zfs-restore"`) {
+		if status != "updated" || !strings.Contains(out, `for = "linux"`) || !strings.Contains(out, `ya emit plugin zfs-restore;`) {
 			t.Fatalf("expected forced replacement, got status=%q:\n%s", status, out)
+		}
+	})
+
+	t.Run("upgrades legacy direct plugin zfs-restore entry in place", func(t *testing.T) {
+		legacy := `[mgr]
+prepend_keymap = [
+  { on = "r", run = "plugin zfs-restore", desc = "Rename (or hard-restore to LIVE in ZFS snapshots)" },
+]
+`
+		out, status, err := MergeYaziKeymapTOML(legacy, "hard", false)
+		if err != nil {
+			t.Fatalf("legacy upgrade failed: %v", err)
+		}
+		if status != "updated" || !strings.Contains(out, `for = "linux"`) || !strings.Contains(out, `ya emit rename --cursor=before_ext`) {
+			t.Fatalf("expected legacy entry upgraded, got status=%q:\n%s", status, out)
 		}
 	})
 
@@ -176,8 +194,11 @@ func TestInitYaziSubcommandInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read installed plugin: %v", err)
 	}
-	if !strings.Contains(string(pluginBytes), "parse_zfs_snapshot_path") {
-		t.Errorf("installed plugin missing expected content")
+	if !strings.Contains(string(pluginBytes), "parse_zfs_snapshot_path") ||
+		!strings.Contains(string(pluginBytes), "is_zfs_filesystem") ||
+		!strings.Contains(string(pluginBytes), "has_lazyzfs") ||
+		!strings.Contains(string(pluginBytes), "is_local_path") {
+		t.Errorf("installed plugin missing expected ZFS/dotfiles safety guards")
 	}
 
 	keymapBytes, err := os.ReadFile(filepath.Join(tmpCfg, "keymap.toml"))

@@ -83,8 +83,10 @@ lazyzfs tm --width 24 .    # 自定义左侧时间轴宽度百分比（18-50）
 ### 4. Yazi 快照恢复插件（`r` 键复用）
 
 在只读 ZFS 快照路径（`/.zfs/snapshot/<snap>/...`）中，Yazi 默认的 `r`（重命名）不可用。安装内置插件后：
-- 在 `/.zfs/snapshot/<snap>/...` 路径下按 `r`：弹窗确认并将选中项（支持多选）执行 **Hard 恢复**（`lazyzfs restore --hard`，默认自动创建 `pre-restore_*` 安全快照）回到对应 Live 路径；
-- 在非快照路径（包括可写的 ZFS Live 目录）下按 `r`：自动回退为 Yazi 原生重命名，完全不影响日常使用；
+- **仅在真实 ZFS 快照目录激活**：`keymap.toml` 绑定带 `for = "linux"` 且在触发前校验当前路径位于 `*/.zfs/snapshot*`、底层确为 ZFS 文件系统（`stat -f`）、且 `lazyzfs` 与插件文件均存在；
+- **多机器共用 dotfiles 零报错**：在 macOS / Windows、非 ZFS 的 Linux 机器或未安装该插件/未安装 `lazyzfs` 的环境中，不会尝试加载 `zfs-restore.yazi/main.lua`，按 `r` 始终保持 Yazi 原生重命名；
+- 在真实 ZFS 快照路径下按 `r`：弹窗确认并将选中项（支持多选）执行 **Hard 恢复**（`lazyzfs restore --hard`，默认自动创建 `pre-restore_*` 安全快照）回到对应 Live 路径；
+- 在非快照路径（包括可写的 ZFS Live 目录、远程 VFS 如 `sftp://`）下按 `r`：自动回退为 Yazi 原生重命名，完全不影响日常使用；
 - 在单独启动的 `yazi` 与 `lazyzfs tm`（`ztm`）中均可生效。
 
 一键安装（会安全无损地合并到已有 `~/.config/yazi/keymap.toml`，不会覆盖原有配置）：
