@@ -54,6 +54,9 @@ func TestMergeYaziKeymapTOML(t *testing.T) {
 		if !strings.Contains(out, `stat -f -c "%T:%t" "$PWD"`) || !strings.Contains(out, `ya emit rename --cursor=before_ext`) {
 			t.Errorf("expected ZFS guard and rename fallback in keymap:\n%s", out)
 		}
+		if !strings.Contains(out, `for = "macos", run = "rename --cursor=before_ext"`) || !strings.Contains(out, `for = "windows", run = "rename --cursor=before_ext"`) {
+			t.Errorf("expected macOS and Windows native rename fallbacks in keymap:\n%s", out)
+		}
 	})
 
 	t.Run("inserts into existing multiline prepend_keymap without clobbering multi-key r bindings", func(t *testing.T) {
@@ -129,8 +132,16 @@ prepend_keymap = [
 		if err != nil {
 			t.Fatalf("legacy upgrade failed: %v", err)
 		}
-		if status != "updated" || !strings.Contains(out, `for = "linux"`) || !strings.Contains(out, `ya emit rename --cursor=before_ext`) {
-			t.Fatalf("expected legacy entry upgraded, got status=%q:\n%s", status, out)
+		if status != "updated" || !strings.Contains(out, `for = "linux"`) || !strings.Contains(out, `for = "macos"`) || !strings.Contains(out, `for = "windows"`) {
+			t.Fatalf("expected legacy entry upgraded with OS fallbacks, got status=%q:\n%s", status, out)
+		}
+		// Upgrading again must be idempotent.
+		out2, status2, err := MergeYaziKeymapTOML(out, "hard", false)
+		if err != nil {
+			t.Fatalf("second legacy upgrade failed: %v", err)
+		}
+		if status2 != "unchanged" || out2 != out {
+			t.Fatalf("expected unchanged on second run, got status=%q:\n%s", status2, out2)
 		}
 	})
 

@@ -243,10 +243,9 @@ var (
 	rePrependStart  = regexp.MustCompile(`^\s*prepend_keymap\s*=\s*\[`)
 )
 
-// YaziKeymapEntry returns the single TOML inline-table line for binding `r` to zfs-restore.
-// It is scoped to Linux (`for = "linux"`) and guards plugin invocation in shell so shared
-// dotfiles never attempt to load zfs-restore.yazi on macOS/Windows, non-ZFS directories,
-// or machines where lazyzfs or the plugin file is not installed.
+// YaziKeymapEntry returns the single TOML inline-table line for binding `r` to zfs-restore
+// on Linux. It guards plugin invocation in shell so shared dotfiles never attempt to load
+// zfs-restore.yazi in non-ZFS directories or machines without lazyzfs/plugin installed.
 func YaziKeymapEntry(mode string) string {
 	pluginCmd := "ya emit plugin zfs-restore"
 	desc := "Rename (or hard-restore to LIVE in ZFS snapshots)"
@@ -261,6 +260,30 @@ func YaziKeymapEntry(mode string) string {
 	return fmt.Sprintf(`{ on = "r", for = "linux", run = '%s', desc = "%s" }`, runCmd, desc)
 }
 
+// YaziKeymapEntries returns the full set of TOML inline-table lines to bind `r`:
+// Linux gets the ZFS-guarded dispatcher, while macOS and Windows explicitly retain
+// Yazi's native rename (because a `for = "linux"` prepend_keymap entry still shadows
+// the built-in `r` binding on non-Linux hosts unless paired with OS fallbacks).
+func YaziKeymapEntries(mode string) []string {
+	return []string{
+		YaziKeymapEntry(mode),
+		`{ on = "r", for = "macos", run = "rename --cursor=before_ext", desc = "Rename selected file(s)" }`,
+		`{ on = "r", for = "windows", run = "rename --cursor=before_ext", desc = "Rename selected file(s)" }`,
+	}
+}
+
+func formatKeymapEntries(indent string, entries []string, trailingComma bool) []string {
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		line := indent + e
+		if trailingComma || i < len(entries)-1 {
+			line += ","
+		}
+		out[i] = line
+	}
+	return out
+}
+
 // MergeYaziKeymapTOML safely and idempotently merges the zfs-restore `r` keybinding into an
 // existing Yazi keymap.toml while preserving all comments, formatting, and existing bindings.
 // status is one of: "created", "inserted", "updated", "unchanged".
@@ -268,17 +291,18 @@ func MergeYaziKeymapTOML(existing, mode string, force bool) (string, string, err
 	if mode == "" {
 		mode = "hard"
 	}
-	entry := YaziKeymapEntry(mode)
+	entries := YaziKeymapEntries(mode)
+	entry := entries[0]
 
 	if strings.TrimSpace(existing) == "" {
-		out := "[mgr]\n\nprepend_keymap = [\n  " + entry + ",\n]\n"
+		out := "[mgr]\n\nprepend_keymap = [\n" + strings.Join(formatKeymapEntries("  ", entries, true), "\n") + "\n]\n"
 		return out, "created", nil
 	}
 
 	hasTrailingNL := strings.HasSuffix(existing, "\n")
 	lines := strings.Split(strings.TrimSuffix(existing, "\n"), "\n")
 
-	// 1. If zfs-restore is already bound, update in place (idempotent).
+	// 1. If zfs-restore is already bound, update in place and ensure non-Linux rename fallbacks exist (idempotent).
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") {
@@ -286,14 +310,54 @@ func MergeYaziKeymapTOML(existing, mode string, force bool) (string, string, err
 		}
 		if strings.Contains(line, "plugin zfs-restore") {
 			indent := leadingWhitespace(line)
-			want := indent + entry
-			if strings.HasSuffix(strings.TrimRight(line, " \t"), ",") {
-				want += ","
+			hasComma := strings.HasSuffix(strings.TrimRight(stripTOMLComment(line), " \t"), ",")
+			wantFirst := indent + entry
+			if hasComma {
+				wantFirst += ","
 			}
-			if line == want {
+
+			// Determine missing OS fallback entries (macos / windows) in the same section.
+			secStart, secEnd := findTOMLSection(lines, "mgr")
+			if secStart < 0 {
+				secStart, secEnd = findTOMLSection(lines, "manager")
+			}
+			if secStart < 0 {
+				secStart, secEnd = 0, len(lines)
+			}
+			var missing []string
+			for _, fb := range entries[1:] {
+				platform := `for = "macos"`
+				if strings.Contains(fb, `for = "windows"`) {
+					platform = `for = "windows"`
+				}
+				found := false
+				for j := secStart; j < secEnd; j++ {
+					code := stripTOMLComment(lines[j])
+					if reSingleRKey.MatchString(code) && strings.Contains(code, platform) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					missing = append(missing, fb)
+				}
+			}
+
+			if line == wantFirst && len(missing) == 0 {
 				return existing, "unchanged", nil
 			}
-			lines[i] = want
+			if len(missing) > 0 && !strings.HasSuffix(wantFirst, ",") {
+				wantFirst += ","
+			}
+			lines[i] = wantFirst
+			if len(missing) > 0 {
+				insert := formatKeymapEntries(indent, missing, hasComma)
+				out := make([]string, 0, len(lines)+len(insert))
+				out = append(out, lines[:i+1]...)
+				out = append(out, insert...)
+				out = append(out, lines[i+1:]...)
+				lines = out
+			}
 			return joinLines(lines, hasTrailingNL), "updated", nil
 		}
 	}
@@ -312,9 +376,9 @@ func MergeYaziKeymapTOML(existing, mode string, force bool) (string, string, err
 		lines = append(lines,
 			"[mgr]",
 			"prepend_keymap = [",
-			"  "+entry+",",
-			"]",
 		)
+		lines = append(lines, formatKeymapEntries("  ", entries, true)...)
+		lines = append(lines, "]")
 		return joinLines(lines, true), "inserted", nil
 	}
 
@@ -329,12 +393,13 @@ func MergeYaziKeymapTOML(existing, mode string, force bool) (string, string, err
 				)
 			}
 			indent := leadingWhitespace(lines[i])
-			want := indent + entry
-			if strings.HasSuffix(strings.TrimRight(code, " \t"), ",") {
-				want += ","
-			}
-			lines[i] = want
-			return joinLines(lines, hasTrailingNL), "updated", nil
+			hasComma := strings.HasSuffix(strings.TrimRight(code, " \t"), ",")
+			repl := formatKeymapEntries(indent, entries, hasComma)
+			out := make([]string, 0, len(lines)-1+len(repl))
+			out = append(out, lines[:i]...)
+			out = append(out, repl...)
+			out = append(out, lines[i+1:]...)
+			return joinLines(out, hasTrailingNL), "updated", nil
 		}
 	}
 
@@ -352,9 +417,9 @@ func MergeYaziKeymapTOML(existing, mode string, force bool) (string, string, err
 		insert := []string{
 			"",
 			"prepend_keymap = [",
-			"  " + entry + ",",
-			"]",
 		}
+		insert = append(insert, formatKeymapEntries("  ", entries, true)...)
+		insert = append(insert, "]")
 		out := make([]string, 0, len(lines)+len(insert))
 		out = append(out, lines[:secStart+1]...)
 		out = append(out, insert...)
@@ -378,21 +443,14 @@ func MergeYaziKeymapTOML(existing, mode string, force bool) (string, string, err
 		suffix := line[closePos:]
 		var repl []string
 		if inner == "" {
-			repl = []string{
-				prefix,
-				"  " + entry + ",",
-				suffix,
-			}
+			repl = append([]string{prefix}, formatKeymapEntries("  ", entries, true)...)
+			repl = append(repl, suffix)
 		} else {
 			if !strings.HasSuffix(inner, ",") {
 				inner += ","
 			}
-			repl = []string{
-				prefix,
-				"  " + inner,
-				"  " + entry + ",",
-				suffix,
-			}
+			repl = append([]string{prefix, "  " + inner}, formatKeymapEntries("  ", entries, true)...)
+			repl = append(repl, suffix)
 		}
 		out := make([]string, 0, len(lines)+len(repl))
 		out = append(out, lines[:pkStart]...)
@@ -402,7 +460,7 @@ func MergeYaziKeymapTOML(existing, mode string, force bool) (string, string, err
 	}
 
 	// Multi-line prepend_keymap array: detect indentation from existing entries and ensure
-	// the last non-comment item has a trailing comma before appending our entry.
+	// the last non-comment item has a trailing comma before appending our entries.
 	indent := "  "
 	lastItemIdx := -1
 	for i := closeIdx - 1; i > pkStart; i-- {
@@ -427,10 +485,10 @@ func MergeYaziKeymapTOML(existing, mode string, force bool) (string, string, err
 		}
 	}
 
-	newLine := indent + entry + ","
-	out := make([]string, 0, len(lines)+1)
+	newLines := formatKeymapEntries(indent, entries, true)
+	out := make([]string, 0, len(lines)+len(newLines))
 	out = append(out, lines[:closeIdx]...)
-	out = append(out, newLine)
+	out = append(out, newLines...)
 	out = append(out, lines[closeIdx:]...)
 	return joinLines(out, hasTrailingNL), "inserted", nil
 }
@@ -589,7 +647,9 @@ func runInitYazi(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "# 2. Save plugin to ~/.config/yazi/plugins/zfs-restore.yazi/main.lua:")
 	fmt.Fprintln(stdout, "#    lazyzfs init yazi --plugin > ~/.config/yazi/plugins/zfs-restore.yazi/main.lua")
 	fmt.Fprintln(stdout, "# 3. Add to [mgr].prepend_keymap in ~/.config/yazi/keymap.toml:")
-	fmt.Fprintf(stdout, "  %s,\n", YaziKeymapEntry(mode))
+	for _, line := range formatKeymapEntries("  ", YaziKeymapEntries(mode), true) {
+		fmt.Fprintln(stdout, line)
+	}
 	return 0
 }
 
